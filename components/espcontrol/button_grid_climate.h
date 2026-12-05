@@ -1,5 +1,10 @@
 #pragma once
 
+#include "lvgl_object_flags.h"
+
+#include <limits>
+
+#include "climate_modal_lifetime.h"
 #include "climate_subscription_policy.h"
 #include "climate_state_logic.h"
 #include "climate_target_logic.h"
@@ -7,6 +12,8 @@
 // Internal implementation detail for button_grid.h. Include button_grid.h from device YAML.
 
 // ── Climate control card helpers ─────────────────────────────────────
+
+inline void climate_control_hide_modal();
 
 constexpr uint32_t CLIMATE_COOLING_COLOR = 0x2979FF;
 constexpr int CLIMATE_SUPPORT_TARGET_TEMPERATURE =
@@ -18,7 +25,8 @@ constexpr int CLIMATE_DEFAULT_LOW_TENTHS = 180;
 constexpr int CLIMATE_DEFAULT_HIGH_TENTHS = 220;
 constexpr int CLIMATE_DEFAULT_MIN_TENTHS = 50;
 constexpr int CLIMATE_DEFAULT_MAX_TENTHS = 350;
-constexpr int CLIMATE_DEFAULT_STEP_TENTHS = 5;
+constexpr int CLIMATE_TENTH_DEGREE_STEP_TENTHS = 1;
+constexpr int CLIMATE_HALF_DEGREE_STEP_TENTHS = 5;
 constexpr int CLIMATE_WHOLE_NUMBER_STEP_TENTHS = 10;
 constexpr uint32_t CLIMATE_TEMP_DEBOUNCE_MS = 450;
 constexpr int CLIMATE_MODAL_ARC_SIZE_PERCENT = 88;
@@ -107,17 +115,26 @@ struct ClimateControlCtx {
   int high_tenths = CLIMATE_DEFAULT_HIGH_TENTHS;
   int min_tenths = CLIMATE_DEFAULT_MIN_TENTHS;
   int max_tenths = CLIMATE_DEFAULT_MAX_TENTHS;
+  int reported_min_tenths = CLIMATE_DEFAULT_MIN_TENTHS;
   bool custom_min = false;
   bool custom_max = false;
   bool received_min = false;
   bool received_max = false;
-  int step_tenths = CLIMATE_DEFAULT_STEP_TENTHS;
+  int reported_step_tenths = 0;
   int configured_step_tenths = CLIMATE_WHOLE_NUMBER_STEP_TENTHS;
   int precision = 0;
   std::string label_display = "label";
   std::string number_display = "target";
-  int pending_target_tenths = CLIMATE_DEFAULT_TARGET_TENTHS;
+  // Keep reports separate while plus/minus edits wait for their debounce.
+  int reported_target_tenths = CLIMATE_DEFAULT_TARGET_TENTHS;
+  int reported_low_tenths = CLIMATE_DEFAULT_LOW_TENTHS;
+  int reported_high_tenths = CLIMATE_DEFAULT_HIGH_TENTHS;
+  uint32_t pending_connection_generation = 0;
   bool pending_temp_send = false;
+  bool temperature_send_in_progress = false;
+  bool pending_target_edit = false;
+  bool pending_low_edit = false;
+  bool pending_high_edit = false;
   lv_timer_t *debounce_timer = nullptr;
   uint32_t accent_color = DEFAULT_ACCENT_COLOR;
   uint32_t secondary_color = theme_display_color(current_theme().surface_primary);
@@ -251,8 +268,18 @@ inline ClimateOptionClick *climate_next_option_click(ClimateControlModalUi &ui,
   return click;
 }
 
+// Production registers only the one demanded climate modal. Unprofiled
+// standalone renderers keep their original eager-card registry capacity.
+inline constexpr int climate_control_ref_capacity() {
+#ifdef ESPCONTROL_DEVICE_UI_SLOT_COUNT
+  return 1;
+#else
+  return MAX_GRID_SLOTS + MAX_SUBPAGE_ITEMS;
+#endif
+}
+
 inline ClimateControlCtx **climate_control_refs() {
-  static ClimateControlCtx *refs[MAX_GRID_SLOTS + MAX_SUBPAGE_ITEMS];
+  static ClimateControlCtx *refs[climate_control_ref_capacity()];
   return refs;
 }
 
@@ -262,6 +289,7 @@ inline int &climate_control_ref_count() {
 }
 
 inline void reset_climate_control_refs() {
+  for (int i = 0; i < climate_control_ref_capacity(); ++i) climate_control_refs()[i] = nullptr;
   climate_control_ref_count() = 0;
 }
 
@@ -282,19 +310,24 @@ inline bool climate_unavailable_value(const std::string &value) {
   return value.empty() || value == "unknown" || value == "unavailable";
 }
 
+inline bool climate_tenths_from_float(float parsed, int &out) {
+  if (!std::isfinite(parsed)) return false;
+  const float rounded = parsed * 10.0f + (parsed >= 0.0f ? 0.5f : -0.5f);
+  if (!std::isfinite(rounded) || static_cast<double>(rounded) < std::numeric_limits<int>::min() ||
+      static_cast<double>(rounded) > std::numeric_limits<int>::max()) return false;
+  out = static_cast<int>(rounded);
+  return true;
+}
+
 inline bool climate_parse_tenths(esphome::StringRef value, int &out) {
   float parsed = 0.0f;
-  if (!parse_float_ref(value, parsed) || !std::isfinite(parsed)) return false;
-  out = (int)(parsed * 10.0f + (parsed >= 0.0f ? 0.5f : -0.5f));
-  return true;
+  return parse_float_ref(value, parsed) && climate_tenths_from_float(parsed, out);
 }
 
 inline bool climate_parse_tenths_string(const std::string &value, int &out) {
   char *end = nullptr;
   float parsed = strtof(value.c_str(), &end);
-  if (end == value.c_str() || !std::isfinite(parsed)) return false;
-  out = (int)(parsed * 10.0f + (parsed >= 0.0f ? 0.5f : -0.5f));
-  return true;
+  return end != value.c_str() && climate_tenths_from_float(parsed, out);
 }
 
 inline bool climate_parse_supported_features(esphome::StringRef value, int &features) {
@@ -349,17 +382,19 @@ inline int climate_clamp_tenths(ClimateControlCtx *ctx, int value) {
 }
 
 inline int climate_effective_step_tenths(ClimateControlCtx *ctx) {
-  if (!ctx) return CLIMATE_DEFAULT_STEP_TENTHS;
-  if (ctx->configured_step_tenths == CLIMATE_DEFAULT_STEP_TENTHS ||
-      ctx->configured_step_tenths == CLIMATE_WHOLE_NUMBER_STEP_TENTHS)
-    return ctx->configured_step_tenths;
-  return CLIMATE_WHOLE_NUMBER_STEP_TENTHS;
+  if (!ctx) return CLIMATE_WHOLE_NUMBER_STEP_TENTHS;
+  if (ctx->configured_step_tenths == CLIMATE_TENTH_DEGREE_STEP_TENTHS)
+    return std::max(ctx->configured_step_tenths, ctx->reported_step_tenths);
+  return ctx->configured_step_tenths;
 }
 
 inline int climate_round_to_step(ClimateControlCtx *ctx, int value) {
   if (!ctx) return value;
   int step = climate_effective_step_tenths(ctx);
+  // Fine control follows the thermostat's temperature grid from its reported minimum.
   int base = ctx->precision <= 0 ? 0 : ctx->min_tenths;
+  if (ctx->configured_step_tenths == CLIMATE_TENTH_DEGREE_STEP_TENTHS)
+    base = ctx->reported_min_tenths;
   int delta = value - base;
   int rounded = base + ((delta >= 0 ? delta + step / 2 : delta - step / 2) / step) * step;
   return climate_clamp_tenths(ctx, rounded);
@@ -456,23 +491,21 @@ inline int climate_constrain_selected_target(ClimateControlCtx *ctx, int value) 
 inline std::string climate_format_tenths(int value, int precision) {
   char buf[20];
   if (precision <= 0) {
-    int rounded = (value >= 0 ? value + 5 : value - 5) / 10;
-    snprintf(buf, sizeof(buf), "%d", rounded);
+    int64_t rounded = (static_cast<int64_t>(value) + (value >= 0 ? 5 : -5)) / 10;
+    snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(rounded));
   } else {
-    int sign = value < 0 ? -1 : 1;
-    int abs_v = value < 0 ? -value : value;
-    int whole = abs_v / 10;
-    int tenth = abs_v % 10;
-    if (precision == 1) snprintf(buf, sizeof(buf), "%s%d.%d", sign < 0 ? "-" : "", whole, tenth);
-    else if (precision == 2) snprintf(buf, sizeof(buf), "%s%d.%d0", sign < 0 ? "-" : "", whole, tenth);
-    else snprintf(buf, sizeof(buf), "%s%d.%d00", sign < 0 ? "-" : "", whole, tenth);
+    const int64_t magnitude = value < 0 ? -static_cast<int64_t>(value) : value;
+    snprintf(buf, sizeof(buf), "%s%lld.%lld%s", value < 0 ? "-" : "",
+             static_cast<long long>(magnitude / 10), static_cast<long long>(magnitude % 10),
+             precision == 1 ? "" : precision == 2 ? "0" : "00");
   }
   return buf;
 }
 
 inline int climate_target_display_precision(ClimateControlCtx *ctx) {
   if (!ctx) return 0;
-  return ctx->configured_step_tenths == CLIMATE_DEFAULT_STEP_TENTHS && ctx->precision <= 0
+  if (ctx->configured_step_tenths == CLIMATE_TENTH_DEGREE_STEP_TENTHS) return 1;
+  return ctx->configured_step_tenths == CLIMATE_HALF_DEGREE_STEP_TENTHS && ctx->precision <= 0
     ? 1
     : ctx->precision;
 }
@@ -494,6 +527,16 @@ inline std::string climate_option_label(const std::string &raw) {
   return espcontrol_i18n(sentence_cap_text(value));
 }
 
+// Keep the familiar translated label unless it hides distinct wire values.
+inline std::string climate_option_choice_label(
+    const std::string &raw, const std::vector<std::string> &options) {
+  const std::string label = climate_option_label(raw);
+  for (const auto &other : options) {
+    if (other != raw && climate_option_label(other) == label) return raw;
+  }
+  return label;
+}
+
 inline size_t climate_utf8_char_count(const std::string &value) {
   size_t count = 0;
   for (unsigned char ch : value) {
@@ -508,7 +551,7 @@ inline lv_coord_t climate_option_menu_width(const std::vector<std::string> &opti
   lv_coord_t line_h = font && font->line_height > 0 ? font->line_height : 32;
   lv_coord_t widest_text = 0;
   for (const auto &option : options) {
-    size_t len = climate_utf8_char_count(climate_option_label(option));
+    size_t len = climate_utf8_char_count(climate_option_choice_label(option, options));
     lv_coord_t estimated_w = static_cast<lv_coord_t>(len) * line_h * 3 / 5;
     if (estimated_w > widest_text) widest_text = estimated_w;
   }
@@ -1096,15 +1139,15 @@ inline void climate_update_card(ClimateControlCtx *ctx) {
       lv_label_set_display_text(ctx->icon_lbl,
         climate_card_icon_enabled(ctx) ? ctx->icon_on_glyph : ctx->icon_off_glyph);
       climate_layout_card_icon(ctx->icon_lbl);
-      lv_obj_clear_flag(ctx->icon_lbl, LV_OBJ_FLAG_HIDDEN);
+      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ctx->icon_lbl, false);
     } else {
-      lv_obj_add_flag(ctx->icon_lbl, LV_OBJ_FLAG_HIDDEN);
+      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ctx->icon_lbl, true);
     }
   }
   if (ctx->sensor_container) {
-    if (show_icon) lv_obj_add_flag(ctx->sensor_container, LV_OBJ_FLAG_HIDDEN);
+    if (show_icon) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ctx->sensor_container, true);
     else {
-      lv_obj_clear_flag(ctx->sensor_container, LV_OBJ_FLAG_HIDDEN);
+      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ctx->sensor_container, false);
       climate_layout_card_sensor(ctx->sensor_container);
     }
   }
@@ -1119,44 +1162,72 @@ inline void climate_update_card(ClimateControlCtx *ctx) {
   }
 }
 
-inline void climate_send_action(const std::string &entity_id,
+inline bool climate_send_action(const std::string &entity_id,
                                 const char *service,
                                 const std::vector<std::pair<const char *, std::string>> &data) {
-  if (entity_id.empty() || service == nullptr || service[0] == '\0') return;
+  if (entity_id.empty() || service == nullptr || service[0] == '\0') return false;
   esphome::api::HomeassistantActionRequest req;
-  if (!ha_action_begin(req, service, false, data.size() + 1)) return;
+  if (!ha_action_begin(req, service, false, data.size() + 1)) return false;
   ha_action_add_entity(req, entity_id);
   for (const auto &item : data) {
     ha_action_add_data(req, item.first, item.second.c_str());
   }
-  ha_action_send(req);
+  return ha_action_send(req);
 }
 
 inline std::string climate_service_temp_value(int tenths) {
   char buf[16];
-  int abs_tenths = std::abs(tenths);
-  snprintf(buf, sizeof(buf), "%s%d.%d", tenths < 0 ? "-" : "", abs_tenths / 10, abs_tenths % 10);
+  const int64_t magnitude = tenths < 0 ? -static_cast<int64_t>(tenths) : tenths;
+  snprintf(buf, sizeof(buf), "%s%lld.%lld", tenths < 0 ? "-" : "",
+           static_cast<long long>(magnitude / 10), static_cast<long long>(magnitude % 10));
   return buf;
 }
 
+inline void climate_cancel_temperature_send(ClimateControlCtx *ctx) {
+  if (!ctx) return;
+  if (ctx->pending_temp_send) {
+    ctx->target_tenths = ctx->reported_target_tenths;
+    ctx->low_tenths = ctx->reported_low_tenths;
+    ctx->high_tenths = ctx->reported_high_tenths;
+  }
+  ctx->pending_temp_send = false;
+  ctx->pending_target_edit = ctx->pending_low_edit = ctx->pending_high_edit = false;
+  if (ctx->debounce_timer) lv_timer_pause(ctx->debounce_timer);
+}
+
 inline void climate_send_temperature(ClimateControlCtx *ctx) {
-  if (!ctx || ctx->entity_id.empty() || !climate_modal_temperature_controls_enabled(ctx)) return;
+  if (!ctx || ctx->temperature_send_in_progress || !climate_modal_action_allowed(ctx)) return;
+  if (ctx->entity_id.empty() || !climate_modal_temperature_controls_enabled(ctx) ||
+      !ha_api_state_connected() ||
+      (ctx->pending_temp_send && ctx->pending_connection_generation !=
+        ha_read_coordinator().connection_generation())) {
+    climate_cancel_temperature_send(ctx);
+    climate_update_card(ctx);
+    climate_control_set_modal_value(ctx);
+    return;
+  }
   ClimateTargetKind kind = climate_target_kind(ctx);
   espcontrol::climate::CommandKind command = espcontrol::climate::command_kind(
     kind, climate_target_values_complete(ctx));
+  bool sent = false;
+  // Keep pending edits protected from older state echoes while sending, but
+  // prevent a synchronous panel close from dispatching the same edit again.
+  ctx->temperature_send_in_progress = true;
   if (command == espcontrol::climate::CommandKind::RANGE) {
-    climate_send_action(ctx->entity_id, "climate.set_temperature", {
+    sent = climate_send_action(ctx->entity_id, "climate.set_temperature", {
       {"target_temp_low", climate_service_temp_value(ctx->low_tenths)},
       {"target_temp_high", climate_service_temp_value(ctx->high_tenths)},
     });
   } else if (command == espcontrol::climate::CommandKind::SINGLE) {
-    climate_send_action(ctx->entity_id, "climate.set_temperature", {
+    sent = climate_send_action(ctx->entity_id, "climate.set_temperature", {
       {"temperature", climate_service_temp_value(ctx->target_tenths)},
     });
-  } else {
-    return;
   }
-  ctx->pending_temp_send = false;
+  ctx->temperature_send_in_progress = false;
+  if (sent) ctx->pending_temp_send = false;
+  climate_cancel_temperature_send(ctx);
+  climate_update_card(ctx);
+  climate_control_set_modal_value(ctx);
 }
 
 inline void climate_debounce_timer_cb(lv_timer_t *timer) {
@@ -1167,8 +1238,16 @@ inline void climate_debounce_timer_cb(lv_timer_t *timer) {
 }
 
 inline void climate_schedule_temperature_send(ClimateControlCtx *ctx) {
-  if (!ctx) return;
+  if (!climate_modal_action_allowed(ctx)) return;
+  // Multiple edits before the timer fires can touch either or both endpoints.
+  if (climate_range_target(ctx)) {
+    if (ctx->edit_high) ctx->pending_high_edit = true;
+    else ctx->pending_low_edit = true;
+  } else {
+    ctx->pending_target_edit = true;
+  }
   ctx->pending_temp_send = true;
+  ctx->pending_connection_generation = ha_read_coordinator().connection_generation();
   if (!ctx->debounce_timer) {
     ctx->debounce_timer = lv_timer_create(climate_debounce_timer_cb, CLIMATE_TEMP_DEBOUNCE_MS, ctx);
   }
@@ -1176,13 +1255,9 @@ inline void climate_schedule_temperature_send(ClimateControlCtx *ctx) {
     lv_timer_set_period(ctx->debounce_timer, CLIMATE_TEMP_DEBOUNCE_MS);
     lv_timer_reset(ctx->debounce_timer);
     lv_timer_resume(ctx->debounce_timer);
+  } else {
+    climate_cancel_temperature_send(ctx);
   }
-}
-
-inline void climate_cancel_temperature_send(ClimateControlCtx *ctx) {
-  if (!ctx) return;
-  ctx->pending_temp_send = false;
-  if (ctx->debounce_timer) lv_timer_pause(ctx->debounce_timer);
 }
 
 inline void climate_apply_selected_target(ClimateControlCtx *ctx, int value, bool send_now, bool debounce);
@@ -1211,7 +1286,7 @@ inline void climate_update_drag_preview(ClimateControlCtx *ctx) {
 }
 
 inline void climate_apply_selected_target(ClimateControlCtx *ctx, int value, bool send_now, bool debounce) {
-  if (!ctx) return;
+  if (!climate_modal_action_allowed(ctx)) return;
   if (!climate_modal_temperature_controls_enabled(ctx)) {
     climate_control_set_modal_value(ctx);
     return;
@@ -1249,33 +1324,54 @@ inline void climate_preview_selected_target(ClimateControlCtx *ctx, int value) {
 }
 
 inline std::vector<std::string> climate_parse_options(esphome::StringRef value) {
-  std::string raw = string_ref_limited(value, HA_TEXT_SENSOR_STATE_MAX_LEN);
+  std::string raw = climate_trim(string_ref_limited(value, HA_TEXT_SENSOR_STATE_MAX_LEN));
+  if (raw.size() >= 2 && raw.front() == '[' && raw.back() == ']')
+    raw = raw.substr(1, raw.size() - 2);
   std::vector<std::string> out;
   std::string token;
+  char quote = 0;
+  bool escaped = false;
+  bool quoted_token = false;
+  bool closed_quote = false;
   auto flush = [&]() {
-    std::string v = climate_clean_option_token(token);
+    std::string item = quoted_token ? token : climate_trim(token);
+    if (!item.empty() && std::find(out.begin(), out.end(), item) == out.end())
+      out.push_back(item);
     token.clear();
-    if (v.empty()) return;
-    std::string lower = climate_lower(v);
-    if (lower == "hvacmode" || lower == "fanmode" || lower == "swingmode" || lower == "presetmode") return;
-    bool all_caps = true;
-    bool has_alpha = false;
-    for (char ch : v) {
-      if (std::isalpha((unsigned char)ch)) {
-        has_alpha = true;
-        if (!std::isupper((unsigned char)ch)) all_caps = false;
-      }
-    }
-    if (has_alpha && all_caps) v = lower;
-    for (const auto &existing : out) {
-      if (climate_lower(existing) == climate_lower(v)) return;
-    }
-    out.push_back(v);
+    quoted_token = closed_quote = false;
   };
   for (char ch : raw) {
-    if (ch == ',' || ch == '[' || ch == ']') flush();
-    else token.push_back(ch);
+    if (quote) {
+      if (escaped) {
+        switch (ch) {
+          case 'n': token.push_back('\n'); break;
+          case 'r': token.push_back('\r'); break;
+          case 't': token.push_back('\t'); break;
+          default: token.push_back(ch); break;
+        }
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == quote) {
+        quote = 0;
+        closed_quote = true;
+      } else {
+        token.push_back(ch);
+      }
+    } else if (ch == ',') {
+      flush();
+    } else if ((ch == '\'' || ch == '"') && climate_trim(token).empty() && !closed_quote) {
+      token.clear();
+      quote = ch;
+      quoted_token = true;
+    } else if (closed_quote) {
+      if (!std::isspace(static_cast<unsigned char>(ch))) return {};
+    } else {
+      token.push_back(ch);
+    }
   }
+  // Incomplete quoted input must never become a different action value.
+  if (quote || escaped) return {};
   flush();
   return out;
 }
@@ -1297,10 +1393,10 @@ inline void climate_update_chip(lv_obj_t *chip, const char *title, const std::st
                                 bool visible, bool show_value = true) {
   if (!chip) return;
   if (!visible) {
-    lv_obj_add_flag(chip, LV_OBJ_FLAG_HIDDEN);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(chip, true);
     return;
   }
-  lv_obj_clear_flag(chip, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(chip, false);
   lv_obj_t *label = lv_obj_get_child(chip, 0);
   if (!label) return;
   std::string text = espcontrol_i18n(title);
@@ -1312,10 +1408,10 @@ inline void climate_update_option_chip(lv_obj_t *chip, const char *title,
                                        const std::string &value, bool visible) {
   if (!chip) return;
   if (!visible) {
-    lv_obj_add_flag(chip, LV_OBJ_FLAG_HIDDEN);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(chip, true);
     return;
   }
-  lv_obj_clear_flag(chip, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(chip, false);
   lv_obj_t *text_col = lv_obj_get_child(chip, 1);
   if (!text_col) return;
   lv_obj_t *title_lbl = lv_obj_get_child(text_col, 0);
@@ -1338,7 +1434,7 @@ inline void climate_update_target_chip(lv_obj_t *chip, ClimateControlCtx *ctx,
 }
 
 inline void climate_send_option(ClimateControlCtx *ctx, const std::string &kind, const std::string &value) {
-  if (!ctx || value.empty()) return;
+  if (!ctx || !climate_modal_action_allowed(ctx) || value.empty()) return;
   if (kind == "hvac") {
     std::string service_value = climate_hvac_service_value(value);
     climate_select_target_for_mode(ctx, service_value);
@@ -1381,7 +1477,7 @@ inline bool climate_option_selected(ClimateControlCtx *ctx,
   if (!ctx) return false;
   if (kind == "hvac") return climate_hvac_service_value(value) == ctx->hvac_mode;
   std::string current = climate_option_current_value(ctx, kind);
-  return climate_lower(climate_trim(value)) == climate_lower(climate_trim(current));
+  return value == current;
 }
 
 inline const char *climate_option_icon(const std::string &kind, const std::string &value) {
@@ -1450,7 +1546,7 @@ inline lv_obj_t *climate_create_option_chip(lv_obj_t *parent, const char *icon,
   lv_obj_t *btn = lv_btn_create(parent);
   lv_obj_set_size(btn, compensated_width(240, width_compensation_percent), 94);
   lv_obj_set_flex_grow(btn, 0);
-  lv_obj_add_flag(btn, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLL_CHAIN_HOR>(btn, true);
   lv_obj_set_style_radius(btn, 47, LV_PART_MAIN);
   lv_obj_set_style_bg_color(btn, lv_color_hex(theme_display_color(current_theme().surface_primary)), LV_PART_MAIN);
   lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN);
@@ -1468,7 +1564,7 @@ inline lv_obj_t *climate_create_option_chip(lv_obj_t *parent, const char *icon,
   control_modal_apply_pressed_fill(btn);
 
   lv_obj_t *icon_lbl = lv_label_create(btn);
-  lv_obj_add_flag(icon_lbl, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLL_CHAIN_HOR>(icon_lbl, true);
   lv_label_set_display_text(icon_lbl, icon);
   lv_obj_set_style_text_color(icon_lbl, lv_color_hex(current_theme().text_primary), LV_PART_MAIN);
   lv_obj_set_style_text_align(icon_lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
@@ -1476,7 +1572,7 @@ inline lv_obj_t *climate_create_option_chip(lv_obj_t *parent, const char *icon,
   apply_width_compensation(icon_lbl, width_compensation_percent);
 
   lv_obj_t *text_col = lv_obj_create(btn);
-  lv_obj_add_flag(text_col, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLL_CHAIN_HOR>(text_col, true);
   lv_obj_set_size(text_col, 0, LV_SIZE_CONTENT);
   lv_obj_set_flex_grow(text_col, 1);
   lv_obj_set_style_bg_opa(text_col, LV_OPA_TRANSP, LV_PART_MAIN);
@@ -1487,11 +1583,11 @@ inline lv_obj_t *climate_create_option_chip(lv_obj_t *parent, const char *icon,
   lv_obj_set_style_flex_flow(text_col, LV_FLEX_FLOW_COLUMN, LV_PART_MAIN);
   lv_obj_set_style_flex_main_place(text_col, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
   lv_obj_set_style_flex_cross_place(text_col, LV_FLEX_ALIGN_START, LV_PART_MAIN);
-  lv_obj_clear_flag(text_col, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_clear_flag(text_col, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(text_col, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(text_col, false);
 
   lv_obj_t *title_lbl = lv_label_create(text_col);
-  lv_obj_add_flag(title_lbl, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLL_CHAIN_HOR>(title_lbl, true);
   lv_obj_set_width(title_lbl, lv_pct(100));
   lv_label_set_display_text(title_lbl, espcontrol_i18n(title));
   lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_CLIP);
@@ -1500,7 +1596,7 @@ inline lv_obj_t *climate_create_option_chip(lv_obj_t *parent, const char *icon,
   if (title_font) lv_obj_set_style_text_font(title_lbl, title_font, LV_PART_MAIN);
 
   lv_obj_t *value_lbl = lv_label_create(text_col);
-  lv_obj_add_flag(value_lbl, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLL_CHAIN_HOR>(value_lbl, true);
   lv_obj_set_width(value_lbl, lv_pct(100));
   lv_label_set_display_text(value_lbl, espcontrol_i18n("None"));
   lv_label_set_long_mode(value_lbl, LV_LABEL_LONG_CLIP);
@@ -1513,18 +1609,18 @@ inline lv_obj_t *climate_create_option_chip(lv_obj_t *parent, const char *icon,
 
 inline void climate_set_obj_visible(lv_obj_t *obj, bool visible) {
   if (!obj) return;
-  if (visible) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  if (visible) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(obj, false);
+  else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(obj, true);
 }
 
 inline void climate_set_arc_enabled(lv_obj_t *arc, bool enabled) {
   if (!arc) return;
   if (enabled) {
     lv_obj_clear_state(arc, LV_STATE_DISABLED);
-    lv_obj_add_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(arc, true);
   } else {
     lv_obj_add_state(arc, LV_STATE_DISABLED);
-    lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(arc, false);
   }
 }
 
@@ -1538,7 +1634,7 @@ inline void climate_style_range_target_button(lv_obj_t *btn, bool selected,
   lv_obj_t *label = lv_obj_get_child(btn, 0);
   if (label) {
     lv_obj_set_style_text_color(label, lv_color_hex(
-      selected ? current_theme().text_primary : current_theme().text_muted), LV_PART_MAIN);
+      selected ? readable_text_color_for_bg(selected_color) : current_theme().text_muted), LV_PART_MAIN);
   }
 }
 
@@ -1590,11 +1686,11 @@ inline void climate_set_step_button_enabled(lv_obj_t *btn, bool enabled) {
 
   if (enabled) {
     lv_obj_clear_state(btn, LV_STATE_DISABLED);
-    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(btn, true);
     if (label) lv_obj_clear_state(label, LV_STATE_DISABLED);
   } else {
     lv_obj_add_state(btn, LV_STATE_DISABLED);
-    lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(btn, false);
     if (label) lv_obj_add_state(label, LV_STATE_DISABLED);
   }
 }
@@ -1632,7 +1728,7 @@ inline lv_obj_t *climate_control_create_tab_button(lv_obj_t *parent, const char 
   lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(btn, 0, LV_PART_MAIN);
   control_modal_apply_pressed_fill(btn);
-  lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(btn, false);
   lv_obj_t *label = lv_label_create(btn);
   if (label) {
     lv_label_set_display_text(label, icon);
@@ -1713,7 +1809,7 @@ inline void climate_open_inline_option_list(ClimateControlCtx *ctx, const std::s
   lv_obj_set_style_flex_flow(ui.option_list_view, LV_FLEX_FLOW_ROW_WRAP, LV_PART_MAIN);
   lv_obj_set_style_flex_main_place(ui.option_list_view, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
   lv_obj_set_style_flex_cross_place(ui.option_list_view, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_add_flag(ui.option_list_view, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.option_list_view, true);
   lv_obj_set_scroll_dir(ui.option_list_view, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(ui.option_list_view, LV_SCROLLBAR_MODE_OFF);
 
@@ -1766,7 +1862,7 @@ inline void climate_open_inline_option_list(ClimateControlCtx *ctx, const std::s
         lv_obj_set_style_flex_flow(content_parent, LV_FLEX_FLOW_COLUMN, LV_PART_MAIN);
         lv_obj_set_style_flex_main_place(content_parent, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
         lv_obj_set_style_flex_cross_place(content_parent, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
-        lv_obj_clear_flag(content_parent, LV_OBJ_FLAG_SCROLLABLE);
+        espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(content_parent, false);
       }
 
       lv_obj_t *icon_lbl = lv_label_create(content_parent);
@@ -1784,7 +1880,7 @@ inline void climate_open_inline_option_list(ClimateControlCtx *ctx, const std::s
           ? CLIMATE_MODAL_COMPACT_PORTRAIT_OPTION_ICON_ZOOM : 256);
 
       lv_obj_t *label = lv_label_create(content_parent);
-      lv_label_set_display_text(label, climate_option_label(option).c_str());
+      lv_label_set_display_text(label, climate_option_choice_label(option, section_options).c_str());
       lv_label_set_long_mode(label, compact_portrait_layout ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_WRAP);
       lv_obj_set_width(label, compact_portrait_layout ? LV_SIZE_CONTENT : lv_pct(100));
       lv_obj_set_style_text_color(label, lv_color_hex(text_color), LV_PART_MAIN);
@@ -1794,8 +1890,13 @@ inline void climate_open_inline_option_list(ClimateControlCtx *ctx, const std::s
 
       lv_obj_add_event_cb(btn, [](lv_event_t *e) {
         ClimateOptionClick *click = (ClimateOptionClick *)lv_event_get_user_data(e);
-        if (click) climate_send_option(click->ctx, click->kind, click->value);
-        if (click) climate_open_inline_option_list(click->ctx, click->kind);
+        if (!click) return;
+        // Sending can rebuild the option list and reuse its click records.
+        ClimateControlCtx *context = click->ctx;
+        const std::string kind = click->kind, value = click->value;
+        climate_send_option(context, kind, value);
+        if (climate_control_modal_ui().active == context)
+          climate_open_inline_option_list(context, kind);
       }, LV_EVENT_CLICKED, click);
     }
   };
@@ -1803,6 +1904,7 @@ inline void climate_open_inline_option_list(ClimateControlCtx *ctx, const std::s
   add_section(ui.option_list_view, title, kind, *options);
   lv_obj_move_foreground(ui.option_list_view);
   climate_control_layout_modal(ctx);
+  if (!climate_modal_widgets_ready(ui.overlay)) climate_control_hide_modal();
 }
 
 inline const char *climate_control_tab_kind(ClimateControlTab tab) {
@@ -1911,7 +2013,7 @@ inline void climate_open_option_menu(ClimateControlCtx *ctx, const std::string &
     lv_obj_set_style_pad_left(btn, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_right(btn, 12, LV_PART_MAIN);
     lv_obj_t *label = lv_label_create(btn);
-    lv_label_set_display_text(label, climate_option_label(option).c_str());
+    lv_label_set_display_text(label, climate_option_choice_label(option, *options).c_str());
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_color(label, lv_color_hex(current_theme().text_primary), LV_PART_MAIN);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
@@ -1923,6 +2025,7 @@ inline void climate_open_option_menu(ClimateControlCtx *ctx, const std::string &
       climate_hide_option_menu();
     }, LV_EVENT_CLICKED, click);
   }
+  if (!climate_modal_widgets_ready(ui.menu_overlay)) { climate_control_hide_modal(); return; }
   lv_obj_move_foreground(ui.menu_overlay);
 }
 
@@ -1970,7 +2073,7 @@ inline void climate_control_set_modal_value(ClimateControlCtx *ctx) {
       lv_label_set_display_text(ui.target_lbl, "--");
     else lv_label_set_display_text(ui.target_lbl, climate_format_tenths(
       target, climate_target_display_precision(ctx)).c_str());
-    lv_obj_clear_flag(ui.target_lbl, LV_OBJ_FLAG_CLICKABLE);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(ui.target_lbl, false);
   }
   climate_set_obj_visible(ui.low_target_lbl, dual);
   climate_set_obj_visible(ui.target_separator_lbl, dual);
@@ -2112,7 +2215,7 @@ inline void climate_control_layout_modal(ClimateControlCtx *ctx) {
   lv_obj_set_width(ui.chips, lv_pct(CLIMATE_OPTION_ROW_WIDTH_PERCENT));
   lv_obj_set_height(ui.chips, chip_h);
   lv_obj_set_style_pad_column(ui.chips, chip_gap, LV_PART_MAIN);
-  lv_obj_add_flag(ui.chips, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.chips, true);
   lv_obj_set_scroll_dir(ui.chips, LV_DIR_HOR);
   lv_obj_set_scrollbar_mode(ui.chips, LV_SCROLLBAR_MODE_OFF);
   uint8_t visible_chip_count = 0;
@@ -2213,7 +2316,7 @@ inline void climate_control_layout_modal(ClimateControlCtx *ctx) {
       }
       for (uint32_t i = 0; i < child_count; i++) {
         lv_obj_t *tile = lv_obj_get_child(ui.option_list_view, i);
-        if (!lv_obj_has_flag(tile, LV_OBJ_FLAG_CLICKABLE)) continue;
+        if (!espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_CLICKABLE>(tile)) continue;
         lv_obj_set_size(tile, tile_w, climate_control_option_tile_height(layout, tile_w));
         lv_obj_set_style_radius(tile, control_modal_card_radius(ctx->btn), LV_PART_MAIN);
         if (climate_control_uses_compact_portrait_modal_tuning(layout)) {
@@ -2255,10 +2358,24 @@ inline void climate_hide_action_menu() {
 }
 
 inline void climate_control_hide_modal() {
+  ClimateControlCtx *closed = climate_control_modal_ui().active;
   climate_hide_option_menu();
   ClimateControlModalUi &ui = climate_control_modal_ui();
   control_modal_delete_overlay(ControlModalKind::CLIMATE, ui.overlay);
   ui = ClimateControlModalUi();
+  climate_modal_notify_closed(closed);
+}
+
+inline void unregister_climate_control_context(ClimateControlCtx *ctx) {
+  ClimateControlCtx **refs = climate_control_refs();
+  int &count = climate_control_ref_count();
+  int write_index = 0;
+  for (int read_index = 0; read_index < count; read_index++) {
+    if (refs[read_index] == ctx) continue;
+    refs[write_index++] = refs[read_index];
+  }
+  for (int i = write_index; i < count; ++i) refs[i] = nullptr;
+  count = write_index;
 }
 
 inline void delete_climate_control_context(ClimateControlCtx *ctx) {
@@ -2272,19 +2389,12 @@ inline void delete_climate_control_context(ClimateControlCtx *ctx) {
     lv_timer_del(ctx->debounce_timer);
     ctx->debounce_timer = nullptr;
   }
-  ClimateControlCtx **refs = climate_control_refs();
-  int &count = climate_control_ref_count();
-  int write_index = 0;
-  for (int read_index = 0; read_index < count; read_index++) {
-    if (refs[read_index] == ctx) continue;
-    refs[write_index++] = refs[read_index];
-  }
-  count = write_index;
+  unregister_climate_control_context(ctx);
   delete ctx;
 }
 
 inline bool climate_control_can_open_modal(ClimateControlCtx *ctx) {
-  return !(!ctx || !ctx->available);
+  return ctx && ctx->available && climate_modal_context_current(ctx);
 }
 
 inline void climate_control_open_modal(ClimateControlCtx *ctx) {
@@ -2324,17 +2434,17 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_style_border_width(ui.menu_view, 0, LV_PART_MAIN);
   lv_obj_set_style_shadow_width(ui.menu_view, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(ui.menu_view, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(ui.menu_view, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(ui.menu_view, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.menu_view, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.menu_view, true);
 
   ui.menu_close_btn = control_modal_create_round_button(ui.panel, 32, "\U000F0156", ctx->icon_font,
     theme_display_color(current_theme().border), theme_display_color(current_theme().surface_primary), ctx->width_compensation_percent);
   lv_obj_set_style_bg_opa(ui.menu_close_btn, LV_OPA_TRANSP, LV_PART_MAIN);
   lv_obj_set_style_border_width(ui.menu_close_btn, 0, LV_PART_MAIN);
-  lv_obj_add_flag(ui.menu_close_btn, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_event_cb(ui.menu_close_btn, [](lv_event_t *) {
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.menu_close_btn, true);
+  bind_navigation_button_action(ui.menu_close_btn, [](lv_event_t *) {
     climate_hide_action_menu();
-  }, LV_EVENT_CLICKED, nullptr);
+  }, nullptr);
 
   ui.menu_mode_btn = climate_create_menu_tile(ui.menu_view, find_icon("Fire"), "Mode",
     ctx->icon_font, ctx->option_title_font, ctx->option_value_font,
@@ -2362,7 +2472,7 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_style_bg_opa(ui.arc, LV_OPA_TRANSP, LV_PART_KNOB);
   lv_obj_set_style_border_width(ui.arc, 0, LV_PART_KNOB);
   lv_obj_set_style_shadow_width(ui.arc, 0, LV_PART_KNOB);
-  lv_obj_add_flag(ui.arc, LV_OBJ_FLAG_ADV_HITTEST);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_ADV_HITTEST>(ui.arc, true);
 
   lv_obj_add_event_cb(ui.arc, [](lv_event_t *e) {
     ClimateControlModalUi &ui = climate_control_modal_ui();
@@ -2398,9 +2508,9 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_style_border_width(ui.current_dot, 0, LV_PART_MAIN);
   lv_obj_set_style_shadow_width(ui.current_dot, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(ui.current_dot, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(ui.current_dot, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_clear_flag(ui.current_dot, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(ui.current_dot, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(ui.current_dot, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.current_dot, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.current_dot, true);
 
   ui.handle_dot = lv_obj_create(ui.panel);
   theme_set_primary_foreground_fill(ui.handle_dot);
@@ -2409,9 +2519,9 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_style_border_width(ui.handle_dot, 0, LV_PART_MAIN);
   lv_obj_set_style_shadow_width(ui.handle_dot, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(ui.handle_dot, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(ui.handle_dot, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_clear_flag(ui.handle_dot, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(ui.handle_dot, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(ui.handle_dot, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.handle_dot, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.handle_dot, true);
 
   ui.target_row = lv_obj_create(ui.panel);
   lv_obj_set_size(ui.target_row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
@@ -2422,8 +2532,8 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_layout(ui.target_row, LV_LAYOUT_FLEX);
   lv_obj_set_style_flex_flow(ui.target_row, LV_FLEX_FLOW_ROW, LV_PART_MAIN);
   lv_obj_set_style_flex_cross_place(ui.target_row, LV_FLEX_ALIGN_END, LV_PART_MAIN);
-  lv_obj_clear_flag(ui.target_row, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_clear_flag(ui.target_row, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(ui.target_row, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.target_row, false);
 
   ui.target_lbl = lv_label_create(ui.target_row);
   lv_obj_set_style_text_color(ui.target_lbl, lv_color_hex(current_theme().text_primary), LV_PART_MAIN);
@@ -2441,9 +2551,9 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
       ? ctx->range_number_font : ctx->number_font;
     if (range_font) lv_obj_set_style_text_font(label, range_font, LV_PART_MAIN);
     apply_text_width_compensation(label);
-    lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(label, false);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(label, false);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(label, true);
     return label;
   };
   ui.low_target_lbl = create_range_target_label();
@@ -2457,7 +2567,7 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
     ? ctx->range_number_font : ctx->number_font;
   if (range_font)
     lv_obj_set_style_text_font(ui.target_separator_lbl, range_font, LV_PART_MAIN);
-  lv_obj_add_flag(ui.target_separator_lbl, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.target_separator_lbl, true);
 
   ui.high_target_lbl = create_range_target_label();
 
@@ -2499,8 +2609,8 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_style_flex_flow(ui.range_toggle, LV_FLEX_FLOW_ROW, LV_PART_MAIN);
   lv_obj_set_style_flex_main_place(ui.range_toggle, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
   lv_obj_set_style_flex_cross_place(ui.range_toggle, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_clear_flag(ui.range_toggle, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(ui.range_toggle, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.range_toggle, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.range_toggle, true);
 
   auto create_range_target_button = [&](const char *icon) {
     lv_obj_t *btn = lv_btn_create(ui.range_toggle);
@@ -2510,7 +2620,7 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
     lv_obj_set_style_border_width(btn, 0, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(btn, 0, LV_PART_MAIN);
-    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(btn, false);
     control_modal_apply_pressed_fill(btn);
     lv_obj_t *label = lv_label_create(btn);
     lv_label_set_display_text(label, icon);
@@ -2547,7 +2657,7 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   lv_obj_set_style_flex_flow(ui.chips, LV_FLEX_FLOW_ROW, LV_PART_MAIN);
   lv_obj_set_style_flex_main_place(ui.chips, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
   lv_obj_set_style_flex_cross_place(ui.chips, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_add_flag(ui.chips, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.chips, true);
   lv_obj_set_scroll_dir(ui.chips, LV_DIR_HOR);
   lv_obj_set_scrollbar_mode(ui.chips, LV_SCROLLBAR_MODE_OFF);
 
@@ -2571,11 +2681,11 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
     ui.chips, find_icon("Swap Horizontal"), "Horizontal Swing",
     chip_icon_font, ctx->option_title_font, ctx->option_value_font,
     ctx->width_compensation_percent);
-  lv_obj_add_flag(ui.mode_chip, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_flag(ui.preset_chip, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_flag(ui.fan_chip, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_flag(ui.swing_chip, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_flag(ui.horizontal_swing_chip, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.mode_chip, true);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.preset_chip, true);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.fan_chip, true);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.swing_chip, true);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.horizontal_swing_chip, true);
   lv_obj_add_event_cb(ui.target_chip, [](lv_event_t *) {
     ClimateControlModalUi &ui = climate_control_modal_ui();
     if (ui.active) climate_open_option_menu(ui.active, "target");
@@ -2602,8 +2712,11 @@ inline void climate_control_open_modal(ClimateControlCtx *ctx) {
   }, LV_EVENT_CLICKED, nullptr);
 
   climate_control_set_modal_value(ctx);
+  if (ui.active != ctx) return;
   climate_control_layout_modal(ctx);
   climate_control_set_modal_value(ctx);
+  if (ui.active != ctx) return;
+  if (!climate_modal_widgets_ready(ui.overlay)) { climate_control_hide_modal(); return; }
   lv_obj_move_foreground(ui.overlay);
 }
 
@@ -2621,14 +2734,14 @@ inline void setup_climate_control_button(lv_obj_t *btn, lv_obj_t *icon_lbl,
     lv_label_set_display_text(icon_lbl, (p.icon.empty() || p.icon == "Auto") ? find_icon("Thermostat") : find_icon(p.icon.c_str()));
     if (show_icon) {
       climate_layout_card_icon(icon_lbl);
-      lv_obj_clear_flag(icon_lbl, LV_OBJ_FLAG_HIDDEN);
+      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(icon_lbl, false);
     } else {
-      lv_obj_add_flag(icon_lbl, LV_OBJ_FLAG_HIDDEN);
+      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(icon_lbl, true);
     }
   }
   if (sensor_container) {
-    if (show_icon) lv_obj_add_flag(sensor_container, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_clear_flag(sensor_container, LV_OBJ_FLAG_HIDDEN);
+    if (show_icon) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(sensor_container, true);
+    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(sensor_container, false);
     climate_layout_card_sensor(sensor_container);
   }
   if (sensor_lbl) lv_label_set_display_text(sensor_lbl, "--");
@@ -2657,10 +2770,12 @@ inline ClimateControlCtx *create_climate_control_context(
   climate_apply_saved_range(ctx, p.precision);
   ctx->label_display = normalize_climate_label_display(cfg_option_value(p.options, "label_display"));
   ctx->number_display = normalize_climate_number_display(cfg_option_value(p.options, "number_display"));
-  ctx->configured_step_tenths = normalize_climate_temperature_step(
-    cfg_option_value(p.options, "temperature_step")) == "0.5"
-      ? CLIMATE_DEFAULT_STEP_TENTHS
-      : CLIMATE_WHOLE_NUMBER_STEP_TENTHS;
+  const auto temperature_step = normalize_climate_temperature_step(
+    cfg_option_value(p.options, "temperature_step"));
+  if (temperature_step == "0.1")
+    ctx->configured_step_tenths = CLIMATE_TENTH_DEGREE_STEP_TENTHS;
+  else if (temperature_step == "0.5")
+    ctx->configured_step_tenths = CLIMATE_HALF_DEGREE_STEP_TENTHS;
   ctx->options = p.options;
   ctx->configured_tab_mask = espcontrol::climate::configured_climate_tab_mask(
     normalize_climate_control_tabs_value(
@@ -2688,7 +2803,7 @@ inline ClimateControlCtx *create_climate_control_context(
   ctx->width_compensation_percent = normalize_width_compensation_percent(width_compensation_percent);
   if (btn) lv_obj_set_user_data(btn, ctx);
   int &count = climate_control_ref_count();
-  if (count < MAX_GRID_SLOTS + MAX_SUBPAGE_ITEMS) climate_control_refs()[count++] = ctx;
+  if (count < climate_control_ref_capacity()) climate_control_refs()[count++] = ctx;
   climate_update_card(ctx);
   return ctx;
 }
@@ -2715,11 +2830,17 @@ inline void subscribe_climate_control_state(ClimateControlCtx *ctx) {
         if (!active()) return;
         std::string mode = climate_hvac_service_value(
           string_ref_limited(state, HA_SHORT_STATE_MAX_LEN));
-        if (mode != ctx->hvac_mode) climate_select_target_for_mode(ctx, mode);
+        if (mode != ctx->hvac_mode) {
+          climate_cancel_temperature_send(ctx);
+          climate_select_target_for_mode(ctx, mode);
+        }
         ctx->hvac_mode = mode;
         ctx->available = !climate_unavailable_value(ctx->hvac_mode);
         if (!ctx->available) ctx->hvac_mode = "off";
-        if (!ctx->available) climate_control_hide_modal();
+        if (!ctx->available) {
+          climate_cancel_temperature_send(ctx);
+          if (climate_control_modal_ui().active == ctx) climate_control_hide_modal();
+        }
         refresh();
       })
   );
@@ -2759,17 +2880,24 @@ inline void subscribe_climate_control_state(ClimateControlCtx *ctx) {
         refresh();
       })
   );
-  auto subscribe_temp = [ctx, refresh, active](const char *attr, int ClimateControlCtx::*field, bool ClimateControlCtx::*has_field) {
+  auto subscribe_temp = [ctx, refresh, active](const char *attr, int ClimateControlCtx::*field, bool ClimateControlCtx::*has_field, int ClimateControlCtx::*reported = nullptr) {
     ha_subscribe_attribute(
       ctx->entity_id, std::string(attr),
       std::function<void(esphome::StringRef)>(
-        [ctx, refresh, active, field, has_field](esphome::StringRef value) {
+        [ctx, refresh, active, field, has_field, reported](esphome::StringRef value) {
           if (!active()) return;
           int tenths = 0;
           if (climate_parse_tenths(value, tenths)) {
             // Home Assistant can send temperatures before min/max attributes on boot.
             // Store the real value and clamp only where the dial needs a bounded range.
-            ctx->*field = tenths;
+            if (reported) ctx->*reported = tenths;
+            // Protect only endpoints actually edited in this debounce window.
+            // A fresh report for the other endpoint belongs in the paired command.
+            const bool editing = ctx->pending_temp_send && (
+              (field == &ClimateControlCtx::target_tenths && ctx->pending_target_edit) ||
+              (field == &ClimateControlCtx::low_tenths && ctx->pending_low_edit) ||
+              (field == &ClimateControlCtx::high_tenths && ctx->pending_high_edit));
+            if (!editing) ctx->*field = tenths;
             ctx->*has_field = true;
           } else {
             ctx->*has_field = false;
@@ -2781,18 +2909,21 @@ inline void subscribe_climate_control_state(ClimateControlCtx *ctx) {
     );
   };
   subscribe_temp("current_temperature", &ClimateControlCtx::current_tenths, &ClimateControlCtx::has_current);
-  subscribe_temp("temperature", &ClimateControlCtx::target_tenths, &ClimateControlCtx::has_target);
-  subscribe_temp("target_temp_low", &ClimateControlCtx::low_tenths, &ClimateControlCtx::has_low);
-  subscribe_temp("target_temp_high", &ClimateControlCtx::high_tenths, &ClimateControlCtx::has_high);
+  subscribe_temp("temperature", &ClimateControlCtx::target_tenths, &ClimateControlCtx::has_target, &ClimateControlCtx::reported_target_tenths);
+  subscribe_temp("target_temp_low", &ClimateControlCtx::low_tenths, &ClimateControlCtx::has_low, &ClimateControlCtx::reported_low_tenths);
+  subscribe_temp("target_temp_high", &ClimateControlCtx::high_tenths, &ClimateControlCtx::has_high, &ClimateControlCtx::reported_high_tenths);
   ha_subscribe_attribute(
     ctx->entity_id, std::string("min_temp"),
     std::function<void(esphome::StringRef)>(
       [ctx, refresh, active](esphome::StringRef value) {
         if (!active()) return;
         int tenths = 0;
-        if (!ctx->custom_min && climate_parse_tenths(value, tenths)) {
-          ctx->min_tenths = tenths;
-          ctx->received_min = true;
+        if (climate_parse_tenths(value, tenths)) {
+          ctx->reported_min_tenths = tenths;
+          if (!ctx->custom_min) {
+            ctx->min_tenths = tenths;
+            ctx->received_min = true;
+          }
         }
         climate_normalize_range(ctx);
         refresh();
@@ -2819,9 +2950,9 @@ inline void subscribe_climate_control_state(ClimateControlCtx *ctx) {
         if (!active()) return;
         int tenths = 0;
         if (climate_parse_tenths(value, tenths) && tenths > 0 && tenths <= 100)
-          ctx->step_tenths = tenths;
+          ctx->reported_step_tenths = tenths;
         else
-          ctx->step_tenths = CLIMATE_DEFAULT_STEP_TENTHS;
+          ctx->reported_step_tenths = 0;
         refresh();
       })
   );
@@ -2832,6 +2963,10 @@ inline void subscribe_climate_control_state(ClimateControlCtx *ctx) {
         [ctx, refresh, active, field](esphome::StringRef value) {
           if (!active()) return;
           ctx->*field = climate_parse_options(value);
+          // HVAC values are enums; custom fan/swing/preset values are exact IDs.
+          if (field == &ClimateControlCtx::hvac_modes) {
+            for (auto &mode : ctx->*field) mode = climate_hvac_service_value(mode);
+          }
           climate_mark_optional_subscription_needs(ctx);
           refresh();
         })

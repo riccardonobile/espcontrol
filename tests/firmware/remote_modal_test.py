@@ -36,7 +36,10 @@ def function(file, name):
 
 
 source = (ROOT / 'tests/firmware/remote_modal_test.cpp.in').read_text()
-helpers = ''
+decoder = (HEADERS / 'config_field_decode.h').read_text()
+helpers = decoder[decoder.index('inline int hex_digit('):]
+helpers += function('button_grid_config_parser.h', 'cfg_option_value')
+helpers += function('button_grid_config_parser.h', 'rainfall_uses_forecast')
 for file, name in [
     ('button_grid_actions.h', 'media_card_mode'),
     ('button_grid_media.h', 'media_control_modal_mode'),
@@ -61,11 +64,12 @@ for file, name in [
 helpers += function('button_grid_fan.h', 'fan_control_supported')
 helpers += 'namespace espcontrol::cards {\n'
 for driver in ['light_control', 'cover_modal', 'climate_control', 'fan_control',
-               'alarm', 'image', 'media', 'wifi_qr']:
+               'alarm', 'image', 'media', 'wifi_qr', 'weather']:
     helpers += function('button_grid_' + driver + '_driver.h', driver + '_driver_matches')
+helpers += function('button_grid_weather_driver.h', 'weather_driver_shows_forecast')
 helpers += function('button_grid_numeric_selectable_driver.h', 'numeric_selectable_driver_option_select')
 for driver in ['light_control', 'cover_modal', 'climate_control', 'fan_control',
-               'numeric_selectable', 'media', 'image', 'alarm', 'wifi_qr']:
+               'numeric_selectable', 'media', 'image', 'alarm', 'wifi_qr', 'weather']:
     helpers += function('button_grid_' + driver + '_driver.h', driver + '_driver_modal_target')
 helpers += '}\n'
 helpers += function('button_grid_grid.h', 'grid_release_runtime_allocations')
@@ -74,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix='remote-modal-test-') as directory:
     cpp = Path(directory) / 'test.cpp'
     binary = Path(directory) / 'test'
     cpp.write_text(source)
-    subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-Wall', '-Wextra',
+    subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', "-I", str(Path(__file__).parent), '-Wall', '-Wextra',
                     '-Werror', '-UNDEBUG', '-I', str(HEADERS), str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print('Remote modal lookup, driver dispatch, and lifecycle tests passed.')

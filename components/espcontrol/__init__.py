@@ -6,11 +6,18 @@ EspControlApp owns long-lived firmware services while YAML continues to supply
 device-specific wiring.
 """
 import esphome.codegen as cg
-from esphome.components.esp32 import VARIANT_ESP32S3, get_esp32_variant
 from esphome.components import text
+from esphome.components.esp32 import (
+    CONF_SDKCONFIG_OPTIONS,
+    VARIANT_ESP32P4,
+    VARIANT_ESP32S3,
+    add_idf_sdkconfig_option,
+    get_esp32_variant,
+)
+from esphome.components.lvgl.defines import add_lv_use
 import esphome.config_validation as cv
-from esphome.const import CONF_ID
-from esphome.core import CORE, CoroPriority, coroutine_with_priority
+from esphome.const import CONF_FRAMEWORK, CONF_ID, __version__
+from esphome.core import CORE, CoroPriority, Version, coroutine_with_priority
 import os
 
 CODEOWNERS = ["@jtenniswood"]
@@ -31,12 +38,14 @@ CONF_WEB_AUTH_PASSWORD = "web_auth_password"
 espcontrol_ns = cg.global_ns.namespace("espcontrol")
 EspControlApp = espcontrol_ns.class_("EspControlApp", cg.Component)
 PanelIdentity = espcontrol_ns.class_("PanelIdentity", cg.Component)
+PanelConfigField = espcontrol_ns.namespace("configuration").class_("PanelConfigField", text.Text, cg.Component)
+ResetBoot = espcontrol_ns.namespace("reset").class_("ResetBoot", cg.Component)
 
 PANEL_CONFIG_BUTTON_SCHEMA = cv.Schema(
     {
-        cv.Required(CONF_CONFIG): cv.use_id(text.Text),
+        cv.Required(CONF_CONFIG): cv.use_id(PanelConfigField),
         cv.Required(CONF_SUBPAGE_CHUNKS): cv.All(
-            cv.ensure_list(cv.use_id(text.Text)), cv.Length(min=4, max=8)
+            cv.ensure_list(cv.use_id(PanelConfigField)), cv.Length(min=4, max=8)
         ),
     }
 )
@@ -44,8 +53,8 @@ PANEL_CONFIG_BUTTON_SCHEMA = cv.Schema(
 PANEL_CONFIG_SCHEMA = cv.Schema(
     {
         cv.Required(CONF_DEVICE_PROFILE): cv.string_strict,
-        cv.Required(CONF_BUTTON_ORDER): cv.use_id(text.Text),
-        cv.Optional(CONF_BUTTON_ON_COLOR): cv.use_id(text.Text),
+        cv.Required(CONF_BUTTON_ORDER): cv.use_id(PanelConfigField),
+        cv.Optional(CONF_BUTTON_ON_COLOR): cv.use_id(PanelConfigField),
         cv.Required(CONF_BUTTONS): cv.All(
             cv.ensure_list(PANEL_CONFIG_BUTTON_SCHEMA), cv.Length(min=1, max=32)
         ),
@@ -59,6 +68,7 @@ CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(CONF_ID): cv.declare_id(EspControlApp),
         cv.GenerateID("identity_id"): cv.declare_id(PanelIdentity),
+        cv.GenerateID("reset_boot_id"): cv.declare_id(ResetBoot),
         cv.Optional(CONF_ACTION_RESPONSES, default=True): cv.boolean,
         cv.Optional(CONF_PANEL_CONFIG): PANEL_CONFIG_SCHEMA,
         cv.Optional(CONF_WEB_AUTH_USERNAME, default=""): cv.string_strict,
@@ -79,16 +89,50 @@ def _consume_endpoint_socket(config):
 CONFIG_SCHEMA = cv.All(CONFIG_SCHEMA, _consume_endpoint_socket)
 
 
+@coroutine_with_priority(CoroPriority.FINAL)
+async def _apply_psram_allocator_choice():
+    # ESPHome's PSRAM codegen enables capability-only allocation after it
+    # reads the framework options. Reapply the panel's explicit malloc choice.
+    options = CORE.config["esp32"][CONF_FRAMEWORK][CONF_SDKCONFIG_OPTIONS]
+    if options.get("CONFIG_SPIRAM_USE_MALLOC") == "y" and options.get("CONFIG_SPIRAM_USE_CAPS_ALLOC") == "n":
+        add_idf_sdkconfig_option("CONFIG_SPIRAM_USE_CAPS_ALLOC", False)
+
+
+def register_power_flow_widgets():
+    # Power Flow creates native lines in C++, so YAML's widget discovery cannot
+    # find this dependency. Register it before LVGL emits its configuration.
+    add_lv_use("line")
+
+
 @coroutine_with_priority(CoroPriority.DIAGNOSTICS)
 async def to_code(config):
+    register_power_flow_widgets()
     # Run before safe_mode's early return and before any preference consumers.
     if CORE.config.get("preferences", {}).get("rtc_storage", False):
         raise cv.Invalid("EspControl reset requires flash preferences; remove preferences.rtc_storage")
+    CORE.add_job(_apply_psram_allocator_choice)
     cg.add_define("USE_OTA_STATE_LISTENER")
+    if (get_esp32_variant() == VARIANT_ESP32P4 and
+            config.get(CONF_PANEL_CONFIG, {}).get(CONF_DEVICE_PROFILE) == "esp32-p4-86"):
+        cg.add_define("ESPCONTROL_RESTART_ON_PRIMARY_CORE")
+        cg.add_build_flag("-Wl,--wrap=esp_restart")
+    if get_esp32_variant() == VARIANT_ESP32P4:
+        cg.add_define("ESPCONTROL_P4_RESTART_WORKAROUND")
+        cg.add_build_flag("-Wl,--wrap=esp_restart_noos")
+    # Pooled labels can retain the pinned LVGL refresh descriptors. With no
+    # selected bank these wrappers forward every call unchanged.
+    for operation in ("lv_display_add_event_cb", "lv_display_remove_event_cb_with_user_data"):
+        cg.add_build_flag(f"-Wl,--wrap={operation}")
     for operation in ("begin", "end", "abort"):
         cg.add_build_flag(f"-Wl,--wrap=esp_ota_{operation}")
     if "esp32_hosted" in CORE.config:
-        cg.add_build_flag("-Wl,--wrap=esp_hosted_slave_ota_begin")
+        version = Version.parse(__version__)
+        # ESP-Hosted 3.x redirects the legacy API to the new linker symbol.
+        if (version.major, version.minor) >= (2026, 11):
+            cg.add_define("ESPCONTROL_HOSTED_OTA_V3")
+            cg.add_build_flag("-Wl,--wrap=eh_host_cp_ota_begin")
+        else:
+            cg.add_build_flag("-Wl,--wrap=esp_hosted_slave_ota_begin")
     cg.add_global(cg.RawStatement('#include "esphome/components/espcontrol/device_reset.h"'), prepend=True)
     compiled_networks = bool(CORE.config.get("wifi", {}).get("networks", []))
     # Directly configured ESPHome web authentication must protect our native
@@ -98,15 +142,33 @@ async def to_code(config):
     password = web_auth.get("password", config[CONF_WEB_AUTH_PASSWORD])
     cg.add(espcontrol_ns.namespace("reset").early_startup(
         compiled_networks, username, password))
+    reset_boot = cg.new_Pvariable(config["reset_boot_id"])
+    await cg.register_component(reset_boot, {})
     identity = cg.new_Pvariable(config["identity_id"])
     await cg.register_component(identity, config)
     cg.add(identity.set_web_auth_credentials(username, password))
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_web_auth_credentials(username, password))
+    from .custom_icons import custom_icon_codepoints
+    custom_icons = custom_icon_codepoints(CORE.config.get("font", []))
+    if custom_icons:
+        cg.add(var.set_custom_icons(custom_icons))
 
     panel_config = config.get(CONF_PANEL_CONFIG)
     if panel_config is not None:
+        # Every translation unit includes these generated defines through the
+        # component header, so the application's field layout stays consistent.
+        cg.add_define(
+            "ESPCONTROL_PANEL_CONFIG_TEXT_SLOT_COUNT", len(panel_config[CONF_BUTTONS])
+        )
+        cg.add_define(
+            "ESPCONTROL_PANEL_CONFIG_TEXT_CHUNK_COUNT",
+            max(
+                len(button[CONF_SUBPAGE_CHUNKS])
+                for button in panel_config[CONF_BUTTONS]
+            ),
+        )
         if panel_config[CONF_STORAGE] == "card_images":
             cg.add(var.set_panel_config_card_images_storage(True))
         cg.add(var.set_panel_config_device_profile(panel_config[CONF_DEVICE_PROFILE]))
@@ -123,23 +185,49 @@ async def to_code(config):
             ]
             cg.add(var.set_panel_config_button(slot, button, *subpages))
 
+    if panel_config is not None and "web_server" in CORE.config:
+        from .backup import configured_backup_fields, register_backup
+        await register_backup(panel_config, cg, CORE.config)
+        for section, field, domain, entity_id in configured_backup_fields(CORE.config):
+            if (section, field, domain) == ("settings", "screen_rotation", "select"):
+                cg.add_global(cg.RawStatement(
+                    '#include "esphome/components/espcontrol/mcp_screen_rotation.h"'
+                ), prepend=True)
+                rotation = await cg.get_variable(entity_id)
+                cg.add(espcontrol_ns.namespace("mcp").track_screen_rotation(rotation))
+                break
+
     for update_config in CORE.config.get("update", []):
         update_entity = await cg.get_variable(update_config[CONF_ID])
         cg.add(espcontrol_ns.namespace("reset").watch_update(update_entity))
 
     # ESPHome's native ESP-IDF generator only forwards -D and -W entries from
-    # esphome.build_flags. Route this required S3 compiler option through the
-    # dedicated C++ flag channel as well so generated main.cpp receives it.
+    # esphome.build_flags. Use the C++ flag channel for the S3 so Xtensa can
+    # reach the literals in the generated display and modal code.
     if get_esp32_variant() == VARIANT_ESP32S3:
-        cg.add_cxx_build_flag("-mtext-section-literals")
+        if CORE.using_toolchain_platformio:
+            cg.add_build_flag("-mtext-section-literals")
+        else:
+            cg.add_cxx_build_flag("-mtext-section-literals")
 
     comp_dir = os.path.dirname(os.path.abspath(__file__))
+    if CORE.using_toolchain_platformio:
+        cg.add_build_flag(f"-I{comp_dir}")
     comp_include_dir = comp_dir.replace("\\", "/")
     cg.add_global(
         cg.RawStatement('#include "esphome/components/espcontrol/espcontrol_app.h"'),
         prepend=True,
     )
-    cg.add_build_flag(f"-I{comp_dir}")
+    cg.add_global(
+        cg.RawStatement('#include "esphome/components/espcontrol/lvgl_object_flags.h"'),
+        prepend=True,
+    )
+    # The audited nonvirtual state handler is called across SDK object files.
+    # Preserve its decoder/authentication gate; the version-pinned wrapper uses
+    # the original handler whenever a prepared native lookup is unavailable.
+    cg.add_build_flag(
+        "-Wl,--wrap=_ZN7esphome3api13APIConnection32on_home_assistant_state_responseERKNS0_26HomeAssistantStateResponseE"
+    )
     cg.add_global(cg.RawStatement(f'#include "{comp_include_dir}/clock_bar.h"'), prepend=True)
     cg.add_global(cg.RawStatement(f'#include "{comp_include_dir}/backlight.h"'), prepend=True)
     cg.add_global(

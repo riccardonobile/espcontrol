@@ -121,6 +121,7 @@ inline bool normalize_saved_config_sensor_shadow(Config &config) {
   const std::string source = config.options; std::string out;
   if (config.precision != "icon" && config.precision != "text" && config.precision != "time") append_large_numbers_option(out, source);
   if (config.precision != "time" && cfg_option_token_present(source, "active_color")) saved_config_shadow_append_option(out, "active_color");
+  append_sensor_color_options(out, source, config.precision);
   if (config.precision == "text" && cfg_option_token_present(source, "state_labels")) {
     saved_config_shadow_append_option(out, "state_labels"); std::string input = cfg_option_value(source, "state_input"); std::string output = cfg_option_value(source, "state_output");
     if (input.empty() && !cfg_option_value(source, "state_high_label").empty()) { input = "high"; if (output.empty()) output = cfg_option_value(source, "state_high_label"); }
@@ -225,6 +226,9 @@ inline bool normalize_saved_config_media_shadow(Config &config) {
   else if (!saved_config_shadow_string_in(config.sensor, SAVED_CONFIG_SHADOW_MEDIA_STATE_DISPLAY_MODES, sizeof(SAVED_CONFIG_SHADOW_MEDIA_STATE_DISPLAY_MODES) / sizeof(SAVED_CONFIG_SHADOW_MEDIA_STATE_DISPLAY_MODES[0])) || config.precision != "state") config.precision.clear();
   std::string out; const int max_volume = saved_config_shadow_media_volume(cfg_option_value(source, "volume_max"));
   if (config.sensor == "control_modal") {
+    const std::string power_entity = saved_config_shadow_trim(cfg_option_value(source, "power_entity")); if (!power_entity.empty()) saved_config_shadow_append_option(out, "power_entity", power_entity);
+    const std::string tabs = espcontrol::media::normalize_control_tabs_value(cfg_option_value(source, "media_tabs"), !power_entity.empty()); if (tabs != espcontrol::media::normalize_control_tabs_value("", !power_entity.empty())) saved_config_shadow_append_option(out, "media_tabs", tabs);
+    const std::string speaker_group_entity = saved_config_shadow_trim(cfg_option_value(source, "speaker_group_entity")); if (!speaker_group_entity.empty()) saved_config_shadow_append_option(out, "speaker_group_entity", speaker_group_entity);
     if (saved_config_shadow_trim(cfg_option_value(source, "label_display")) == "label") saved_config_shadow_append_option(out, "label_display", "label");
     if (saved_config_shadow_trim(cfg_option_value(source, "number_display")) == "volume") saved_config_shadow_append_option(out, "number_display", "volume");
     if (max_volume != SAVED_CONFIG_SHADOW_MEDIA_VOLUME_DEFAULT) saved_config_shadow_append_option(out, "volume_max", std::to_string(max_volume));
@@ -235,6 +239,7 @@ inline bool normalize_saved_config_media_shadow(Config &config) {
     const std::string speaker_group_entity = saved_config_shadow_trim(cfg_option_value(source, "speaker_group_entity"));
     if (!speaker_group_entity.empty()) saved_config_shadow_append_option(out, "speaker_group_entity", speaker_group_entity);
     if (max_volume != SAVED_CONFIG_SHADOW_MEDIA_VOLUME_DEFAULT) saved_config_shadow_append_option(out, "volume_max", std::to_string(max_volume));
+    const std::string power_entity = saved_config_shadow_trim(cfg_option_value(source, "power_entity")); if (!power_entity.empty()) saved_config_shadow_append_option(out, "power_entity", power_entity); const std::string tabs = espcontrol::media::normalize_control_tabs_value(cfg_option_value(source, "media_tabs"), !power_entity.empty()); if (tabs != espcontrol::media::normalize_control_tabs_value("", !power_entity.empty())) saved_config_shadow_append_option(out, "media_tabs", tabs);
   } else if (config.sensor == "playlist") {
     const std::string content_id = saved_config_shadow_trim(cfg_option_value(source, "playlist_content_id"));
     const std::string content_type = saved_config_shadow_trim(cfg_option_value(source, "playlist_content_type"));

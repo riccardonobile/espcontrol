@@ -28,7 +28,11 @@ cover_art = (DEVICE / "screen_cover_art.yaml").read_text(encoding="utf-8")
 assert not re.search(r"register_theme_|apply_current_theme|current_theme\(\)", cover_art)
 assert "${cover_art_text_color}" in cover_art
 assert "espcontrol::cover_art::playback_icon_color(" in cover_art
-assert "lv_obj_set_style_text_color(id(cover_art_playback_icon), lv_color_hex(icon_color)" in cover_art
+playback_icons = re.search(r"for \(auto \*icon : \{([^}]+)\}\) \{\s*"
+                           r"lv_obj_set_style_text_color\(icon, lv_color_hex\(icon_color\)", cover_art)
+assert playback_icons is not None
+for icon in ("playback", "track_previous", "track_pause", "track_next"):
+    assert f"id(cover_art_{icon}_icon)" in playback_icons.group(1)
 assert not re.search(r"\$theme_\w+", cover_art)
 assert "bg_color: 0x313131" in cover_art
 assert "text_color: 0xFFFFFF" in cover_art
@@ -45,6 +49,14 @@ grid = (ROOT / "components" / "espcontrol" / "button_grid_grid.h").read_text(enc
 assert 'media_card_mode(config.sensor) != "cover_art"' in media_driver
 assert "media_driver_theme_owned_surface(context, p)" in grid
 assert "media_driver_theme_owned_surface(context, sb_cfg)" in grid
+assert "theme_set_content_background(s.btn, palette.custom_background)" in grid
+assert "neutral_buttons[idx - 1] = context.family" in grid
+assert "!card_palette.custom_background && context.family" not in grid
+assert "grid_card_uses_sensor_surface(context, p, custom_background)" in grid
+assert "grid_card_uses_sensor_surface(context, sb_cfg, card_palette.custom_background)" in grid
+sensor_surface = grid[grid.index("inline bool grid_card_uses_sensor_surface("):grid.index("inline void grid_phase1(")]
+assert "case Driver::IMAGE:" in sensor_surface
+assert "return image_card_modal_fit_enabled(config);" in sensor_surface
 
 # Both successful phase-2 exits refresh only after the main runtimes and any
 # replacement subpages exist; do not move this back into phase-1 registration.
@@ -65,7 +77,8 @@ climate = (firmware / "button_grid_climate.h").read_text(encoding="utf-8")
 alarm = (firmware / "button_grid_alarm.h").read_text(encoding="utf-8")
 for marker in ("register_theme_grid", "register_theme_hud", "navigation_subpages()",
                "theme_restyle_tree(entry.back_button", "theme_restyle_tree(card.button",
-               "CARD_ACCENT_TEXT_COLOR"):
+               "readable_text_color_for_bg(current_button_primary_color())",
+               "image_card_refresh_theme(theme_grid_correct_color(theme.surface_sensor, targets))"):
     assert marker in runtime, marker
 for marker in ("control_modal_track_theme_tab", "control_modal_track_theme_pressed",
                "control_modal_track_theme_disabled", "control_modal_theme_child_deleted",

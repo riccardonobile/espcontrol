@@ -9,7 +9,7 @@
 substitutions:
   espcontrol_component_url: "https://github.com/jtenniswood/espcontrol"
   espcontrol_component_ref: "main"
-  mdi_font_file: "https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/fonts/materialdesignicons-webfont.ttf"
+  icon_font_file: "https://raw.githubusercontent.com/jtenniswood/espcontrol/${espcontrol_component_ref}/common/assets/fonts/espcontrol-icons.ttf"
 
 # ---------------------------------------------------------------------------
 # ESP32-P4 platform (16MB flash, ESP-IDF framework)
@@ -54,7 +54,7 @@ external_components:
       url: ${espcontrol_component_url}
       ref: ${espcontrol_component_ref}
       path: components
-    components: [espcontrol, web_server_idf, artwork_image]
+    components: [espcontrol, captive_portal, web_server_idf, artwork_image]
     refresh: 1s
 
 espcontrol:
@@ -85,7 +85,6 @@ esphome:
   friendly_name: ${friendly_name}
   build_flags:
     - "-Wno-deprecated-declarations"
-    - "-DESPCONTROL_MAX_GRID_SLOTS=6"
     # Force cached ESPHome objects to rebuild after the 2026.5
     # core/scheduler/watchdog changes; stale 2026.4 objects can boot-loop.
     - "-DESPCONTROL_ESPHOME_2026_5_REBUILD=1"
@@ -133,7 +132,6 @@ esphome:
 # ESP32-C6 co-processor (provides WiFi/BLE via SDIO)
 # ---------------------------------------------------------------------------
 esp32_hosted:
-  active_high: true
   variant: ESP32C6
   reset_pin: GPIO54
   cmd_pin: GPIO19
@@ -192,6 +190,7 @@ safe_mode:
 # Shared infrastructure (API, logging, web server, restart button)
 # ---------------------------------------------------------------------------
 packages:
+  psram_malloc: !include ../../../common/device/psram_malloc.yaml
   core_infra: !include ../../../common/device/core_infra.yaml
 
 # ---------------------------------------------------------------------------
@@ -219,6 +218,7 @@ light:
     name: Display Backlight
     icon: mdi:lightbulb-on
     id: display_backlight
+    entity_category: config
     restore_mode: RESTORE_DEFAULT_ON
     default_transition_length: 0s
     gamma_correct: 1.0

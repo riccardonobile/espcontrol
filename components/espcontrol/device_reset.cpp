@@ -1,3 +1,5 @@
+#include "entity_display_name.h"
+
 #include "device_reset.h"
 #include "reset_interlock.h"
 #include "esphome/core/defines.h"
@@ -11,8 +13,12 @@
 #include <nvs.h>
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/components/json/json_util.h"
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
 #include "esphome/components/web_server_idf/web_server_idf.h"
 #include "esphome/components/ota/ota_backend.h"
 #ifdef USE_SWITCH
@@ -40,6 +46,26 @@ struct Entry { std::string ns; std::string key; };
 class NvsStorage final : public Storage {
  public:
   uint32_t wifi_key{88491487UL};
+  bool wifi_override{false};
+  bool read_wifi_override() {
+    nvs_handle_t handle;
+    auto err = nvs_open(JOURNAL_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) { wifi_override = false; return true; }
+    if (err != ESP_OK) return false;
+    uint8_t value = 0;
+    err = nvs_get_u8(handle, "wifi_reset", &value);
+    nvs_close(handle);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return false;
+    wifi_override = value != 0;
+    return true;
+  }
+  bool save_wifi_override() {
+    nvs_handle_t handle;
+    if (nvs_open(JOURNAL_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return false;
+    bool ok = nvs_set_u8(handle, "wifi_reset", 1) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    return ok && read_wifi_override() && wifi_override;
+  }
   bool read(Journal &out) override {
     nvs_handle_t handle;
     const auto opened = nvs_open(JOURNAL_NAMESPACE, NVS_READONLY, &handle);
@@ -102,7 +128,10 @@ class NvsStorage final : public Storage {
   }
   bool verify(Mode mode) override {
     std::vector<Entry> remaining;
-    return panel(false) && entries(mode, remaining) && remaining.empty();
+    // Persist before completing the journal, so an interrupted reset retries
+    // this step. The reset namespace is preserved by both reset modes.
+    return panel(false) && entries(mode, remaining) && remaining.empty() &&
+           (mode != Mode::FACTORY || save_wifi_override());
   }
 } storage;
 class OtaListener : public esphome::ota::OTAGlobalStateListener {
@@ -173,7 +202,7 @@ class ResetHandler : public esphome::web_server_idf::AsyncWebHandler {
         !(journal.pending() && journal.mode == mode && supplied == std::to_string(epoch() - 1))) {
       respond(raw, "409 Conflict", "{\"error\":\"Reload before resetting\"}"); return;
     }
-    if (update_busy()) { respond(raw, "409 Conflict", "{\"error\":\"Firmware installation in progress\"}"); return; }
+    if (update_busy()) { respond(raw, "409 Conflict", "{\"error\":\"Another device operation is in progress\"}"); return; }
     const bool was_pending = journal.pending();
     auto result = interlock.record(storage, journal, mode);
     if (result != Result::ACCEPTED) {
@@ -202,6 +231,8 @@ uint32_t epoch() { return current_epoch.load(); }
 bool pending() { return interlock.pending(); }
 bool ready() { return initialized.load(); }
 bool update_busy() { return interlock.busy(); }
+bool begin_configuration_write() { return ready() && interlock.begin_configuration_write(); }
+void finish_configuration_write() { interlock.finish_configuration_write(); }
 void watch_update(esphome::update::UpdateEntity *entity) {
 #ifdef USE_UPDATE
   update_entities.push_back(entity);
@@ -215,9 +246,17 @@ void watch_update(esphome::update::UpdateEntity *entity) {
 void early_startup(bool compiled_networks, const char *username, const char *password) {
   auth_username = username;
   auth_password = password;
-  storage.wifi_key = wifi_preference_key(compiled_networks, esphome::App.get_config_version_hash());
   for (;;) {
-    if (storage.read(journal) && resume(storage, journal)) break;
+    if (storage.read(journal) && storage.read_wifi_override()) {
+      storage.wifi_key = wifi_preference_key(compiled_networks && !storage.wifi_override,
+                                           esphome::App.get_config_version_hash());
+      if (resume(storage, journal)) {
+        // A factory reset may have enabled the override during this boot.
+        storage.wifi_key = wifi_preference_key(compiled_networks && !storage.wifi_override,
+                                             esphome::App.get_config_version_hash());
+        break;
+      }
+    }
     // No components or networking have restored stale settings yet. Keep that
     // invariant on failure; serial recovery remains available, with automatic
     // retries instead of booting a partially reset panel or reboot-looping.
@@ -227,6 +266,31 @@ void early_startup(bool compiled_networks, const char *username, const char *pas
   current_epoch.store(journal.epoch);
   initialized.store(true);
   esphome::ota::get_global_ota_callback()->add_global_state_listener(&ota_listener);
+}
+void apply_wifi_override() {
+#ifdef USE_WIFI
+  // Never clear this override on connection: ESPHome must keep selecting the
+  // fallback WiFi preference containing the portal/USB-provisioned network.
+  if (storage.wifi_override && esphome::wifi::global_wifi_component != nullptr) {
+    esphome::wifi::global_wifi_component->clear_sta();
+  }
+#endif
+}
+void ResetBoot::setup() {
+  apply_wifi_override();
+#if defined(USE_WIFI) && defined(USE_WIFI_AP)
+  auto *wifi = esphome::wifi::global_wifi_component;
+  if (wifi == nullptr) return;
+  // Keep explicitly configured hotspot credentials/options. Only replace
+  // the empty/default SSID, after the generated WiFiAP has been populated.
+  auto ap = wifi->get_ap();
+  if (!ap.get_ssid().empty() && ap.get_ssid() != esphome::App.get_friendly_name()) return;
+  char mac[esphome::MAC_ADDRESS_BUFFER_SIZE];
+  esphome::get_mac_address_into_buffer(mac);
+  const std::string suffix(mac + sizeof(mac) - 5, 4);
+  ap.set_ssid("EspControl_" + suffix);
+  wifi->set_ap(ap);
+#endif
 }
 void register_handlers(esphome::web_server_idf::AsyncWebServer &server) { server.addHandler(new ResetHandler()); }
 }  // namespace espcontrol::reset
@@ -261,14 +325,25 @@ extern "C" esp_err_t __wrap_esp_ota_abort(esp_ota_handle_t handle) {
 extern "C" void espcontrol_hosted_ota_failed() {
   espcontrol::reset::interlock.set_coprocessor_busy(false);
 }
-extern "C" esp_err_t __real_esp_hosted_slave_ota_begin();
-extern "C" esp_err_t __wrap_esp_hosted_slave_ota_begin() {
+static esp_err_t begin_hosted_ota(esp_err_t (*begin)()) {
   auto &gate = espcontrol::reset::interlock;
   if (!gate.begin_installation(true)) return ESP_ERR_INVALID_STATE;
-  const auto result = __real_esp_hosted_slave_ota_begin();
+  const auto result = begin();
   gate.finish_begin(true, result == ESP_OK);
   return result;
 }
+
+#ifdef ESPCONTROL_HOSTED_OTA_V3
+extern "C" esp_err_t __real_eh_host_cp_ota_begin();
+extern "C" esp_err_t __wrap_eh_host_cp_ota_begin() {
+  return begin_hosted_ota(__real_eh_host_cp_ota_begin);
+}
+#else
+extern "C" esp_err_t __real_esp_hosted_slave_ota_begin();
+extern "C" esp_err_t __wrap_esp_hosted_slave_ota_begin() {
+  return begin_hosted_ota(__real_esp_hosted_slave_ota_begin);
+}
+#endif
 #endif
 
 namespace {
@@ -280,12 +355,13 @@ bool operational_switch_request(httpd_req_t *raw) {
   // Match ESPHome's decoded display-name routes, including sub-devices.
   path.resize(esphome::web_server_idf::url_decode(path.data()));
   if (path.compare(0, 8, "/switch/") != 0) return false;
+  espcontrol::EntityDisplayName display_name;
   for (auto *entity : esphome::App.get_switches()) {
     std::string device;
 #ifdef USE_DEVICES
     if (entity->get_device() != nullptr) device = entity->get_device()->get_name().c_str();
 #endif
-    if (espcontrol::reset::switch_action_matches(path, entity->get_name().c_str(), device)) {
+    if (espcontrol::reset::switch_action_matches(path, display_name.read(*entity).c_str(), device)) {
       return entity->get_entity_category() == esphome::ENTITY_CATEGORY_NONE;
     }
   }

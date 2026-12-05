@@ -8,7 +8,9 @@ import re
 import sys
 from pathlib import Path
 
+from device_profiles import image_card_package_name
 from product_schema import slot_devices
+from device_ui_limits import profile_flag, render_header
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,12 +91,12 @@ def battery_substitution_lines(device: dict) -> list[str]:
                                      "battery_status_icon_label"),
         "      lv_obj_align(id(battery_status_button), LV_ALIGN_TOP_RIGHT,",
         "                   battery_status_icon_x, clock_bar_icon_y);",
-        "      lv_obj_clear_flag(id(battery_status_button), LV_OBJ_FLAG_HIDDEN);",
+        "      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(id(battery_status_button), false);",
         "    } else {",
-        "      lv_obj_add_flag(id(battery_status_button), LV_OBJ_FLAG_HIDDEN);",
+        "      espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(id(battery_status_button), true);",
         "    }",
         "  battery_status_hide_code: |-",
-        "    lv_obj_add_flag(id(battery_status_button), LV_OBJ_FLAG_HIDDEN);",
+        "    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(id(battery_status_button), true);",
     ]
 
 
@@ -110,6 +112,7 @@ def include_line(key: str, include: str) -> str:
 
 def package_file_text(device: dict) -> str:
     package = package_data(device)
+    image_card_package = image_card_package_name(int(device["image_slot_capacity"]))
     network_suffix = "${network_package_suffix}" if package.get("ethernetSelectable") else ""
     network_screen_key = "screen_network" if package.get("ethernetSelectable") else "screen_wifi"
     network_screen_path = (
@@ -148,6 +151,7 @@ def package_file_text(device: dict) -> str:
             "",
             "esphome:",
             "  build_flags:",
+            f'    - "-D{profile_flag(device["slug"])}"',
             '    - "-DESPCONTROL_IMAGE_CARD_MAX_CONTEXTS=${image_card_slot_capacity}"',
             "",
             "packages:",
@@ -246,12 +250,10 @@ def package_file_text(device: dict) -> str:
                 [
                     include_line(
                         "image_cards",
-                        "!include ../../common/device/image_cards.yaml"
-                        if int(device["image_slot_capacity"]) == 4
-                        else f"!include ../../common/device/image_cards_{int(device['image_slot_capacity'])}.yaml",
+                        f"!include ../../common/device/{image_card_package}",
                     )
                 ]
-                if int(device["image_slot_capacity"]) > 0
+                if image_card_package is not None
                 else []
             ),
             "  # ---------------------------------------------------------------------------",
@@ -262,7 +264,7 @@ def package_file_text(device: dict) -> str:
             "",
         ]
     )
-    if device["slug"] == "guition-esp32-p4-jc8012p4a1-v3":
+    if device["slug"] in {"guition-esp32-p4-jc8012p4a1-v3", "guition-esp32-p4-jc1060p470-v3"}:
         lines.extend(
             [
                 "# V3 production-silicon settings. Keep these outside the generated",
@@ -324,18 +326,8 @@ def button_slot_macro() -> str:
     return (
         "#define BTN_SLOT(n) { button_##n##_config, button_##n, button_##n##_icon_label, "
         "button_##n##_text_label, button_##n##_sensor_container, button_##n##_sensor_label, "
-        "button_##n##_unit_label, button_##n##_subpage_label }"
+        "button_##n##_unit_label, button_##n##_subpage_label, button_##n##_secondary_label }"
     )
-
-
-def macro_array(name: str, macro: str, slots: int, per_line: int = 4, indent: str = "            ") -> list[str]:
-    lines = [f"{indent}esphome::text::Text *{name}[] = {{"]
-    values = [f"{macro}({num})" for num in range(1, slots + 1)]
-    for idx in range(0, len(values), per_line):
-        chunk = ", ".join(values[idx : idx + per_line])
-        lines.append(f"{indent}  {chunk},")
-    lines.append(f"{indent}}};")
-    return lines
 
 
 def cfg_lines(device: dict) -> list[str]:
@@ -350,16 +342,21 @@ def cfg_lines(device: dict) -> list[str]:
         lines.append(f"            cfg.cols = portrait ? {device['portrait_cols']} : {device['cols']};")
         if "portrait_slots" in device:
             lines.append(f"            cfg.num_slots = portrait ? {device['portrait_slots']} : {device['slots']};")
-            if device["portrait_slots"] < device["slots"]:
-                lines.append("            if (portrait) {")
-                for slot in range(device["portrait_slots"], device["slots"]):
-                    lines.append(f"              lv_obj_add_flag(slots[{slot}].btn, LV_OBJ_FLAG_HIDDEN);")
-                lines.append("            }")
         if device.get("rotate_width_compensation", False):
             lines.append("            cfg.width_compensation_vertical = portrait;")
     else:
         lines.append(f"            cfg.cols = {device['cols']};")
     lines.append("            cfg.subpage_chevrons_enabled = id(subpage_chevrons_enabled).state;")
+    base_radius = int(device["package"]["substitutions"]["radius"].removesuffix("px"))
+    substitutions = device["package"]["substitutions"]
+    curve_keys = ("card_curve_small_radius", "card_curve_medium_radius", "card_curve_large_radius")
+    curve_radii = [int(substitutions.get(key, "-1px").removesuffix("px")) for key in curve_keys]
+    while curve_radii and curve_radii[-1] == -1:
+        curve_radii.pop()
+    radius_overrides = "".join(f", {radius}" for radius in curve_radii)
+    lines.append(f"            cfg.card_corner_radius = card_curve_radius({base_radius}, id(card_curve_select).current_option(){radius_overrides});")
+    if device.get("continuous_card_corners"):
+        lines.append("            cfg.continuous_card_corners = true;")
     if device.get("info_only"):
         lines.append("            cfg.info_only = true;")
     if device.get("subpage_chevron_x", 0) != 0:
@@ -442,7 +439,15 @@ def cfg_lines(device: dict) -> list[str]:
             f"            cfg.media_cover_art_artist_font = id({device['media_cover_art_artist_font']})->get_lv_font();"
         )
     lines.append(f"            cfg.volume_number_font = id({device['volume_number_font']})->get_lv_font();")
+    if device.get("volume_number_compact_font"):
+        lines.append(
+            f"            cfg.volume_number_compact_font = id({device['volume_number_compact_font']})->get_lv_font();"
+        )
     lines.append(f"            cfg.volume_label_font = id({device['volume_label_font']})->get_lv_font();")
+    if device.get("small_text_font"):
+        lines.append(f"            cfg.small_text_font = id({device['small_text_font']})->get_lv_font();")
+    else:
+        lines.append("            cfg.small_text_font = id(font_text_small)->get_lv_font();")
     if device.get("climate_card_icon_font"):
         lines.append(
             f"            cfg.climate_card_icon_font = id({device['climate_card_icon_font']})->get_lv_font();"
@@ -477,24 +482,19 @@ def cfg_lines(device: dict) -> list[str]:
         lines.append(f"            cfg.image_card_image_count = {image_card_count};")
     if device.get("image_card_diagnostics"):
         lines.append("            cfg.image_card_diagnostics = true;")
-    lines.append("            cfg.home_assistant_base_url = []() {")
-    lines.append("              std::string base = id(cover_art_home_assistant_base_url);")
-    lines.append("              while (!base.empty() && base.back() == '/') base.pop_back();")
-    lines.append("              return base;")
-    lines.append("            };")
     lines.append("            register_webhook_sender([](const std::string &url, const std::string &method, const std::string &body, const std::vector<esphome::http_request::Header> &headers) {")
     lines.append("              auto response = id(http_req).start(url, method, body, headers);")
     lines.append("              if (response == nullptr) {")
-    lines.append("                ESP_LOGW(\"webhook\", \"Webhook request failed to start: %s\", url.c_str());")
+    lines.append("                ESP_LOGW(\"webhook\", \"Webhook %s request failed to start\", method.c_str());")
     lines.append("                return false;")
     lines.append("              }")
     lines.append("              int status = response->status_code;")
     lines.append("              response->end();")
     lines.append("              if (!esphome::http_request::is_success(status)) {")
-    lines.append("                ESP_LOGW(\"webhook\", \"Webhook %s returned HTTP %d\", url.c_str(), status);")
+    lines.append("                ESP_LOGW(\"webhook\", \"Webhook %s returned HTTP %d\", method.c_str(), status);")
     lines.append("                return false;")
     lines.append("              }")
-    lines.append("              ESP_LOGI(\"webhook\", \"Webhook %s returned HTTP %d\", url.c_str(), status);")
+    lines.append("              ESP_LOGI(\"webhook\", \"Webhook %s returned HTTP %d\", method.c_str(), status);")
     lines.append("              return true;")
     lines.append("            });")
     lines.append("            set_width_compensation_vertical_axis(cfg.width_compensation_vertical);")
@@ -505,9 +505,9 @@ def cfg_lines(device: dict) -> list[str]:
     return lines
 
 
-def phase1_block(device: dict) -> str:
+def native_scene_block(device: dict) -> str:
     lines = [
-        "            // BEGIN GENERATED PHASE 1 GRID WIRING",
+        "            // BEGIN GENERATED NATIVE GRID WIRING",
         "            // Generated by scripts/generate_device_slots.py from devices/manifest.json.",
         f"            {button_slot_macro()}",
         "            BtnSlot slots[] = {",
@@ -519,7 +519,14 @@ def phase1_block(device: dict) -> str:
             "            };",
             "            #undef BTN_SLOT",
             *cfg_lines(device),
-            "            // END GENERATED PHASE 1 GRID WIRING",
+            "            const bool native_started = espcontrol::pages::page_native_device_start(",
+            "                *id(espcontrol_app), slots, cfg, id(main_page)->obj, id(button_on_color).state,",
+            "                {[]() { return !id(connectivity_setup_display_active) && id(screen_rotation_ready); },",
+            "                 []() { return !id(screensaver_wake_touch_guard_active); },",
+            "                 cfg.begin_display_takeover, cfg.end_display_takeover},",
+            '                esphome::App.get_friendly_name().c_str(), "${firmware_version}");',
+            '            if (!native_started) ESP_LOGE("pooled_scene", "Native display startup failed; configuration writes are blocked");',
+            "            // END GENERATED NATIVE GRID WIRING",
         ]
     )
     return "\n".join(lines)
@@ -546,113 +553,13 @@ def refresh_block(device: dict, marker: str = "REFRESH GRID") -> str:
             "          #undef BTN_SLOT",
             "          if (!id(screen_rotation_ready)) return;",
             *["          " + line[12:] if line.startswith("            ") else line for line in cfg_lines(device)],
+            "          id(espcontrol_app).request_configuration_text_refresh();",
+        "          auto* native = espcontrol::pages::page_native_device();",
+            "          if (!native || !native->refresh(cfg, id(button_on_color).state))",
+            '            ESP_LOGW("pooled_scene", "Display view refresh could not be prepared");',
             f"          // END GENERATED {marker} WIRING",
         ]
     )
-    return "\n".join(lines)
-
-
-def refresh_subpage_arrays(device: dict) -> list[str]:
-    package = device.get("package") or {}
-    subpage_chunks = int(package.get("subpageConfigChunks") or 8)
-    indent = "          "
-    lines = [
-        "          #define SP_CFG(n) subpage_##n##_config",
-        "          #define SP_EXT(n) subpage_##n##_config_ext",
-        "          #define SP_EXT2(n) subpage_##n##_config_ext_2",
-        "          #define SP_EXT3(n) subpage_##n##_config_ext_3",
-    ]
-    if subpage_chunks >= 8:
-        lines.extend(
-            [
-                "          #define SP_EXT4(n) subpage_##n##_config_ext_4",
-                "          #define SP_EXT5(n) subpage_##n##_config_ext_5",
-                "          #define SP_EXT6(n) subpage_##n##_config_ext_6",
-                "          #define SP_EXT7(n) subpage_##n##_config_ext_7",
-            ]
-        )
-    lines.extend(macro_array("sp_cfgs", "SP_CFG", device["slots"], indent=indent))
-    lines.extend(macro_array("sp_ext", "SP_EXT", device["slots"], indent=indent))
-    lines.extend(macro_array("sp_ext2", "SP_EXT2", device["slots"], indent=indent))
-    lines.extend(macro_array("sp_ext3", "SP_EXT3", device["slots"], indent=indent))
-    if subpage_chunks >= 8:
-        lines.extend(macro_array("sp_ext4", "SP_EXT4", device["slots"], indent=indent))
-        lines.extend(macro_array("sp_ext5", "SP_EXT5", device["slots"], indent=indent))
-        lines.extend(macro_array("sp_ext6", "SP_EXT6", device["slots"], indent=indent))
-        lines.extend(macro_array("sp_ext7", "SP_EXT7", device["slots"], indent=indent))
-    lines.extend(
-        [
-            "          #undef SP_CFG",
-            "          #undef SP_EXT",
-            "          #undef SP_EXT2",
-            "          #undef SP_EXT3",
-        ]
-    )
-    if subpage_chunks >= 8:
-        lines.extend(
-            [
-                "          #undef SP_EXT4",
-                "          #undef SP_EXT5",
-                "          #undef SP_EXT6",
-                "          #undef SP_EXT7",
-            ]
-        )
-    return lines
-
-
-def phase2_block(device: dict) -> str:
-    package = device.get("package") or {}
-    subpage_chunks = int(package.get("subpageConfigChunks") or 8)
-    lines = [
-        "            // BEGIN GENERATED PHASE 2 GRID WIRING",
-        "            // Generated by scripts/generate_device_slots.py from devices/manifest.json.",
-        f"            {button_slot_macro()}",
-        "            #define SP_CFG(n) subpage_##n##_config",
-        "            #define SP_EXT(n) subpage_##n##_config_ext",
-        "            #define SP_EXT2(n) subpage_##n##_config_ext_2",
-        "            #define SP_EXT3(n) subpage_##n##_config_ext_3",
-    ]
-    if subpage_chunks >= 8:
-        lines.extend(
-            [
-                "            #define SP_EXT4(n) subpage_##n##_config_ext_4",
-                "            #define SP_EXT5(n) subpage_##n##_config_ext_5",
-                "            #define SP_EXT6(n) subpage_##n##_config_ext_6",
-                "            #define SP_EXT7(n) subpage_##n##_config_ext_7",
-            ]
-        )
-    lines.append("            BtnSlot slots[] = {")
-    for num in range(1, device["slots"] + 1):
-        lines.append(f"              BTN_SLOT({num}),")
-    lines.append("            };")
-    lines.extend(macro_array("sp_cfgs", "SP_CFG", device["slots"]))
-    lines.extend(macro_array("sp_ext", "SP_EXT", device["slots"]))
-    lines.extend(macro_array("sp_ext2", "SP_EXT2", device["slots"]))
-    lines.extend(macro_array("sp_ext3", "SP_EXT3", device["slots"]))
-    if subpage_chunks >= 8:
-        lines.extend(macro_array("sp_ext4", "SP_EXT4", device["slots"]))
-        lines.extend(macro_array("sp_ext5", "SP_EXT5", device["slots"]))
-        lines.extend(macro_array("sp_ext6", "SP_EXT6", device["slots"]))
-        lines.extend(macro_array("sp_ext7", "SP_EXT7", device["slots"]))
-    lines.extend(
-        [
-            "            #undef BTN_SLOT",
-            "            #undef SP_CFG",
-            "            #undef SP_EXT",
-            "            #undef SP_EXT2",
-            "            #undef SP_EXT3",
-            *cfg_lines(device),
-            "            // END GENERATED PHASE 2 GRID WIRING",
-        ]
-    )
-    if subpage_chunks >= 8:
-        insert_at = lines.index("            #undef SP_EXT3") + 1
-        lines[insert_at:insert_at] = [
-            "            #undef SP_EXT4",
-            "            #undef SP_EXT5",
-            "            #undef SP_EXT6",
-            "            #undef SP_EXT7",
-        ]
     return "\n".join(lines)
 
 
@@ -705,52 +612,6 @@ def display_sensor_subscription_script() -> str:
 
 
 def script_block(device: dict) -> str:
-    after_refresh = [
-        "      - script.execute: clock_bar_apply",
-    ]
-    package = device.get("package") or {}
-    subpage_chunks = int(package.get("subpageConfigChunks") or 8)
-    subpage_rebuild_call = [
-        "          grid_rebuild_all(slots, cfg, sp_cfgs, sp_ext, sp_ext2, sp_ext3, sp_ext4, sp_ext5, sp_ext6, sp_ext7,"
-        if subpage_chunks >= 8
-        else "          grid_rebuild_all(slots, cfg, sp_cfgs, sp_ext, sp_ext2, sp_ext3, nullptr, nullptr, nullptr, nullptr,",
-        "            id(button_order).state,",
-        "            id(button_on_color).state,",
-        "            id(main_page)->obj);",
-    ]
-    subpage_refresh = [
-        "  - id: refresh_subpage_grid",
-        "    mode: restart",
-        "    then:",
-        "      - delay: 3s",
-        "      - lambda: |-",
-        refresh_block(device, "SUBPAGE REFRESH"),
-        *refresh_subpage_arrays(device),
-        *subpage_rebuild_call,
-        "",
-    ]
-    if device.get("refresh_rebuilds_subpages"):
-        return "\n".join(
-            [
-                "script:",
-                "  - id: refresh_button_grid",
-                "    mode: restart",
-                "    then:",
-                "      - delay: 3s",
-                "      - script.execute: apply_button_grid",
-                "  - id: apply_button_grid",
-                "    mode: single",
-                "    then:",
-                "      - lambda: |-",
-                refresh_block(device),
-                *refresh_subpage_arrays(device),
-                *subpage_rebuild_call,
-                *after_refresh,
-                *subpage_refresh,
-                display_sensor_subscription_script(),
-                "",
-            ]
-        )
     return "\n".join(
         [
             "script:",
@@ -764,32 +625,35 @@ def script_block(device: dict) -> str:
             "    then:",
             "      - lambda: |-",
             refresh_block(device),
-            "          grid_refresh_layout(slots, cfg,",
-            "            id(button_order).state,",
-            "            id(main_page)->obj);",
-            *after_refresh,
-            *subpage_refresh,
+            "      - script.execute: clock_bar_apply",
+            "  - id: refresh_subpage_grid",
+            "    mode: restart",
+            "    then:",
+            "      - delay: 3s",
+            "      - script.execute: apply_button_grid",
+            "",
             display_sensor_subscription_script(),
             "",
         ]
     )
 
 
-def replace_phase(text: str, phase: int, block: str, call: str, slug: str) -> str:
-    marker = re.compile(
-        rf"(?ms)^            // BEGIN GENERATED PHASE {phase} GRID WIRING\n"
-        rf".*?^            // END GENERATED PHASE {phase} GRID WIRING"
+def replace_native_startup(text: str, device: dict) -> str:
+    # Replace the complete YAML C++ action, including old calls outside the
+    # generated markers. Stop at the next action so clock/time setup survives.
+    native = re.compile(
+        r"(?m)^        # (?:Phase 1:[^\n]*|Native scene startup)\n"
+        r"        - lambda: \|-\n(?:^            [^\n]*\n|^\n)*"
     )
-    if marker.search(text):
-        return marker.sub(block, text, count=1)
-
-    legacy = re.compile(
-        rf"(?ms)(        # Phase {phase}:.*?\n        - lambda: \|-\n)(.*?)(            {call}\()"
-    )
-    next_text, count = legacy.subn(lambda m: m.group(1) + block + "\n" + m.group(3), text, count=1)
+    block = "        # Native scene startup\n        - lambda: |-\n" + native_scene_block(device) + "\n"
+    text, count = native.subn(lambda _: block, text, count=1)
     if count != 1:
-        raise ValueError(f"Could not find phase {phase} wiring block for {slug}")
-    return next_text
+        raise ValueError(f"Could not find native startup wiring for {device['slug']}")
+    phase2 = re.compile(
+        r"(?m)^        # Phase 2:[^\n]*\n"
+        r"        - lambda: \|-\n(?:^            [^\n]*\n|^\n)*"
+    )
+    return phase2.sub("", text, count=1)
 
 
 def replace_script_block(text: str, device: dict) -> str:
@@ -812,8 +676,7 @@ def replace_sensor_blocks(text: str, device: dict) -> str:
         "        - script.execute: refresh_display_sensor_subscriptions\n",
         text,
     )
-    text = replace_phase(text, 1, phase1_block(device), "grid_phase1", device["slug"])
-    text = replace_phase(text, 2, phase2_block(device), "grid_phase2", device["slug"])
+    text = replace_native_startup(text, device)
     text = re.sub(
         r"(?m)^              id\(button_on_color\)\.state,\n"
         r"              id\(button_off_color\)\.state,\n"
@@ -839,7 +702,7 @@ def replace_sensor_blocks(text: str, device: dict) -> str:
 
 
 def update(path: Path, new_text: str, check: bool, changed: list[Path]) -> None:
-    old_text = path.read_text(encoding="utf-8")
+    old_text = path.read_text(encoding="utf-8") if path.exists() else None
     if old_text == new_text:
         return
     changed.append(path)
@@ -867,8 +730,12 @@ def assert_generated_block_markers(package_path: Path, sensor_path: Path) -> Non
     assert_marker_pair(package_text, package_path, "BEGIN GENERATED BUTTON PACKAGES", "END GENERATED BUTTON PACKAGES")
     assert_optional_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED REFRESH GRID WIRING", "END GENERATED REFRESH GRID WIRING")
     assert_optional_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED SUBPAGE REFRESH WIRING", "END GENERATED SUBPAGE REFRESH WIRING")
-    assert_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED PHASE 1 GRID WIRING", "END GENERATED PHASE 1 GRID WIRING")
-    assert_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED PHASE 2 GRID WIRING", "END GENERATED PHASE 2 GRID WIRING")
+    if "BEGIN GENERATED NATIVE GRID WIRING" in sensor_text:
+        assert_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED NATIVE GRID WIRING", "END GENERATED NATIVE GRID WIRING")
+    else:
+        # Accept the previous generated format only as migration input.
+        assert_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED PHASE 1 GRID WIRING", "END GENERATED PHASE 1 GRID WIRING")
+        assert_marker_pair(sensor_text, sensor_path, "BEGIN GENERATED PHASE 2 GRID WIRING", "END GENERATED PHASE 2 GRID WIRING")
 
 
 def main() -> int:
@@ -877,6 +744,8 @@ def main() -> int:
     args = parser.parse_args()
 
     changed: list[Path] = []
+    update(ROOT / "components/espcontrol/device_ui_limits_generated.h",
+           render_header(), args.check, changed)
     for device in slot_devices():
         slug = device["slug"]
         package_path = ROOT / "devices" / slug / "packages.yaml"

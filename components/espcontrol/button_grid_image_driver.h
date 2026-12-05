@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lvgl_object_flags.h"
+
 #include "card_modal_target.h"
 
 // Shared lifecycle driver for Image cards. The downloader, cache, geometry,
@@ -14,9 +16,13 @@ inline bool image_driver_matches(const Context &context) {
 }
 
 inline bool image_driver_setup_visual(
-    BtnSlot &slot, const ParsedCfg &, const Context &context) {
+    BtnSlot &slot, const ParsedCfg &config, const Context &context,
+    const CardPalette &palette) {
   if (!image_driver_matches(context)) return false;
-  setup_image_card(slot);
+  if (image_card_modal_fit_enabled(config)) {
+    sensor_driver_apply_background(slot, palette);
+  }
+  setup_image_card(slot, palette);
   return true;
 }
 
@@ -44,10 +50,10 @@ inline bool image_driver_refresh_layout(
       image_card_refresh_loading_layout(loading);
     }
   }
-  if (slot.text_lbl && !lv_obj_has_flag(slot.text_lbl, LV_OBJ_FLAG_HIDDEN)) {
+  if (slot.text_lbl && !espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(slot.text_lbl)) {
     image_card_align_label_stack(slot.text_lbl, slot.btn, slot.icon_lbl);
   }
-  if (slot.icon_lbl && !lv_obj_has_flag(slot.icon_lbl, LV_OBJ_FLAG_HIDDEN)) {
+  if (slot.icon_lbl && !espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(slot.icon_lbl)) {
     image_card_align_icon(slot.icon_lbl, slot.btn);
   }
   return true;
@@ -66,18 +72,18 @@ inline void image_driver_reset_pool(const GridConfig &grid) {
 
 inline bool image_driver_bind_main(
     BtnSlot &slot, const ParsedCfg &config, const Context &context,
-    const GridConfig &grid) {
+    const GridConfig &grid, const CardPalette &palette) {
   if (!image_driver_matches(context) ||
       context.surface != Surface::MAIN_GRID) return false;
-  return image_card_bind_runtime(slot, config, grid, false);
+  return image_card_bind_runtime(slot, config, grid, palette.surface_sensor_val, false);
 }
 
 inline bool image_driver_bind_subpage(
     BtnSlot &slot, const ParsedCfg &config, const Context &context,
-    const GridConfig &grid) {
+    const GridConfig &grid, const CardPalette &palette) {
   if (!image_driver_matches(context) ||
       context.surface != Surface::SUBPAGE) return false;
-  return image_card_bind_runtime(slot, config, grid, true);
+  return image_card_bind_runtime(slot, config, grid, palette.surface_sensor_val, true);
 }
 
 inline bool image_driver_handle_main_click(

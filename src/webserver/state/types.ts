@@ -1,5 +1,7 @@
+import type { PanelConfigDocument } from "../model/panel_config";
 import type { CardConfig } from "../contracts/types";
 import type { ClipboardEntry } from "../features/clipboard";
+import type { PageCardClipboard } from "../model/page_card_transfer";
 import type { SlotSizeMap } from "../model/grid";
 
 export interface DeviceConfigFeatures {
@@ -17,10 +19,15 @@ export interface DeviceConfigFeatures {
 }
 
 export interface DeviceConfig {
+  readonly cardRadiusPixels?: number;
+  readonly cardCurveRadii?: Readonly<Record<string, number>>;
+  readonly continuousCorners?: boolean;
   readonly slots: number;
   readonly cols: number;
   readonly rows: number;
   readonly screenSize: string;
+  readonly displayWidth?: number;
+  readonly displayHeight?: number;
   readonly dragMode: "swap" | "displace";
   readonly dragAnimation: boolean;
   readonly imageSlotCapacity: number;
@@ -87,10 +94,12 @@ export interface RuntimeSubpage {
   grid: number[];
   sizes: SlotSizeMap;
   backLabel?: string;
+  backColor?: string;
 }
 
 export interface AppClipboard {
   buttons: ClipboardEntry[];
+  native?: PageCardClipboard & { readonly cut: boolean };
 }
 
 export interface SettingsDraft {
@@ -125,6 +134,7 @@ export interface AppState {
   _clockBarTemperatureEntitiesReceived: boolean;
   _clockBarTemperatureVisibilityReceived: boolean;
   temperatureUnit: string;
+  forecastOrder: string;
   clockBarOn: boolean;
   _clockBarStateValues: Record<string, boolean>;
   clockBarTimeOn: boolean;
@@ -140,15 +150,22 @@ export interface AppState {
   alarmDelayFinalCountdown: number;
   networkTransport: string;
   wifiStrengthPercent: number;
+  clockBarTemperaturePrecision: number;
   temperatureDegreeSymbolOn: boolean;
   subpageChevronsOn: boolean;
   presenceEntity: string;
+  screensaverSensorSupported: boolean;
+  screensaverSensor: { entity: string; label: string; unit: string };
   screensaverCameraEntity: string;
   screensaverCameraSupported: boolean;
+  clockDateSupported: boolean;
+  clockDateOn: boolean;
   clockOverlaySupported: boolean;
   screensaverMetadataEntity: string;
   metadataOverlayOn: boolean;
   screensaverCameraImageMode: string;
+  screensaverCameraDimming: number;
+  screensaverCameraDimmingSupported: boolean;
   mediaPlayerSleepPreventionOn: boolean;
   mediaPlayerSleepPreventionEntity: string;
   coverArtScreensaverOn: boolean;
@@ -159,6 +176,7 @@ export interface AppState {
   coverArtFilteringEnabled: boolean;
   coverArtDelay: number;
   coverArtPlaybackControlOn: boolean;
+  coverArtTrackControlsOn: boolean;
   coverArtTrackOverlayDuration: number;
   coverArtHideExternalInputOn: boolean;
   homeAssistantArtworkProtocol: string;
@@ -187,6 +205,8 @@ export interface AppState {
   brightnessNightVal: number;
   brightnessMode: string;
   themeMode: string;
+  cardCurve: string;
+  cardCurveSupported: boolean;
   themeAutoMethod: string;
   themeActive: string;
   themeLightStart: string;
@@ -266,6 +286,12 @@ export interface AppState {
   clockBarTempRestoreIndoor: boolean;
   clockBarTempRestoreOutdoor: boolean;
   clockBarTempRestoreEntities: string[];
+  nativePanelDocument: PanelConfigDocument | null;
+  nativePageSnapshotLoaded: boolean;
+  nativeHasNestedPages: boolean;
+  nativeConfigReadOnly: boolean;
+  nativeConfigLoading: boolean;
+  nativeTransferActive: boolean;
   subpages: Record<string, RuntimeSubpage>;
   subpageRaw: Record<string, Record<string, string>>;
   subpageSavePending: Record<string, string>;

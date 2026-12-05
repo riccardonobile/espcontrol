@@ -1,3 +1,5 @@
+#include "lvgl_flag_stubs.h"
+
 // Compiled by cover_art_activation_test.py with production YAML action bodies.
 #include <algorithm>
 #include <cassert>
@@ -63,7 +65,7 @@ struct Script {
   void stop() { actions.stop(); }
   bool is_running() { return actions.is_running(); }
 };
-struct CallbackAction : Action {
+struct CallbackAction final : Action {
   std::function<void()> callback;
   explicit CallbackAction(std::function<void()> fn) : callback(std::move(fn)) {}
   void play_complex() override {
@@ -74,6 +76,7 @@ struct CallbackAction : Action {
   void play() override { callback(); }
 };
 struct Delay : Action {
+  virtual ~Delay() = default;
   uint32_t delay;
   explicit Delay(uint32_t delay) : delay(delay) {}
   void play_complex() override {
@@ -83,7 +86,7 @@ struct Delay : Action {
   void play() override {}
   void stop() override { cancel(this); }
 };
-struct Wait : Delay {
+struct Wait final : Delay {
   Script &target;
   explicit Wait(Script &target) : Delay(1), target(target) {}
   void poll() {
@@ -92,7 +95,7 @@ struct Wait : Delay {
   }
   void play_complex() override { ++this->num_running_; poll(); }
 };
-struct Branch : Action {
+struct Branch final : Action {
   std::function<bool()> condition;
   ActionList yes, no;
   CallbackAction continuation{[this] { this->play_next_(); }};
@@ -104,20 +107,22 @@ struct Branch : Action {
   void play() override {}
   void stop() override { yes.stop(); no.stop(); }
 };
-std::vector<std::unique_ptr<Action>> owned;
+// The SDK Action base has no virtual destructor. Preserve the concrete deleter
+// when storing heterogeneous fixture nodes through their Action interface.
+std::vector<std::shared_ptr<Action>> owned;
 Action *make_action(Script &, std::function<void()> callback) {
-  owned.push_back(std::make_unique<CallbackAction>(std::move(callback)));
+  owned.push_back(std::make_shared<CallbackAction>(std::move(callback)));
   return owned.back().get();
 }
 Action *make_delay(Script &, uint32_t delay) {
-  owned.push_back(std::make_unique<Delay>(delay)); return owned.back().get();
+  owned.push_back(std::make_shared<Delay>(delay)); return owned.back().get();
 }
 Action *make_wait(Script &, Script &target) {
-  owned.push_back(std::make_unique<Wait>(target)); return owned.back().get();
+  owned.push_back(std::make_shared<Wait>(target)); return owned.back().get();
 }
 Action *make_if(Script &, std::function<bool()> condition,
                 std::initializer_list<Action *> yes, std::initializer_list<Action *> no) {
-  auto node = std::make_unique<Branch>(std::move(condition));
+  auto node = std::make_shared<Branch>(std::move(condition));
   node->yes.add_actions(yes); node->yes.add_action(&node->continuation);
   node->no.add_actions(no); node->no.add_action(&node->continuation);
   owned.push_back(std::move(node)); return owned.back().get();
@@ -169,9 +174,11 @@ struct Heap { bool available(const char*, size_t, size_t) { return true; } };
 HaReadCoordinator<Transport, Heap> coordinator;
 void ha_release_callbacks_for_owner(void *owner) { coordinator.release_owner(owner); }
 void ha_log_subscription_diagnostics(const char*) {}
-int cover_art_image_widget = 0;
+struct CoverArtImageWidget {} cover_art_image;
+auto *cover_art_image_widget = &cover_art_image;
 constexpr int LV_OBJ_FLAG_HIDDEN = 1;
-void lv_obj_add_flag(int, int) {}
+void lv_obj_add_flag(CoverArtImageWidget *, int) {}
+void lv_obj_clear_flag(CoverArtImageWidget *, int) {}
 #define id(x) x
 #define ESP_LOGD(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)

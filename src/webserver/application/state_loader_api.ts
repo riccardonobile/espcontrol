@@ -1,5 +1,7 @@
 import { state } from "../state/app_instance";
+import { WEB_UI_COLORS } from "../state/ui_tokens";
 import { ENTITY_CATALOG } from "../generated/entity_catalog";
+import type { PanelConfigDocument } from "../model";
 import type { UiRuntimeState } from "./state";
 import type { ApplicationLayoutState } from "./application_context";
 import {
@@ -21,6 +23,8 @@ import type { GridMigrationFeature } from "./grid_migration";
 export interface StateLoaderDependencies {
     readonly subpageEntityKeys: () => string[];
     readonly connectEvents: () => void;
+    readonly readNativeLayout: () => Promise<PanelConfigDocument | "unavailable" | "legacy">;
+    readonly applyNativeLayout: (document: PanelConfigDocument) => void;
 }
 
 export interface StateLoaderFeature {
@@ -28,8 +32,9 @@ export interface StateLoaderFeature {
     cardStateEntities(): any[];
     settingsStateEntities(): any[];
     subpageStateEntities(): any[];
-    loadStateItems(items?: any[], handleState?: (state: any) => void, concurrency?: number): Promise<number>;
-    loadInitialState(handleState?: (state: any) => void, onLoaded?: () => void): void;
+    loadStateItems(items?: any[], handleState?: (state: any) => void, concurrency?: number, strict?: boolean): Promise<number>;
+    loadInitialState(handleState: (event: unknown) => void, onLoaded?: () => void): Promise<void>;
+    waitForInitialState(): Promise<void>;
     refreshFirmwareVersion(): Promise<void>;
     refreshScreensaverTimeout(): void;
     waitForReboot(): void;
@@ -80,53 +85,79 @@ export function createStateLoaderFeature(runtime: UiRuntimeState, layout: Applic
     function subpageStateEntities(this: any) {
         return entityStateItemsForSlots(dependencies.subpageEntityKeys());
     }
-    function loadStateItems(this: any, items?: any, handleState?: any, concurrency?: any) {
+    let initialRead: Promise<void> | null = null;
+    function loadStateItems(this: any, items?: any, handleState?: any, concurrency?: any, strict = false) {
         var index: any = 0;
         var active: any = 0;
         var loadedCount: any = 0;
+        let failed = false;
         var limit: any = Math.max(1, concurrency || 1);
-        return new Promise<number>(function (this: any, resolve?: any) {
+        return new Promise<number>(function (this: any, resolve?: any, reject?: any) {
             function done(this: any) {
                 active--;
                 run();
             }
             function run(this: any) {
                 if (index >= items.length && active === 0) {
-                    resolve(loadedCount);
+                    if (strict && failed) reject(new Error("Could not read the saved configuration."));
+                    else resolve(loadedCount);
                     return;
                 }
                 while (active < limit && index < items.length) {
                     var item: any = items[index++];
                     active++;
-                    getJsonQuietly(entityDetailPath(item[0], item[1], entityInitialDetail(item[0]))).then(function (this: any, data?: any) {
+                    getJsonQuietly(entityDetailPath(item[0], item[1], entityInitialDetail(item[0])), undefined, { strict }).then(function (this: any, data?: any) {
                         if (data) {
                             loadedCount++;
                             handleState(data);
                         }
-                    }).then(done, done);
+                    }).then(done, () => { failed = true; done(); });
                 }
             }
             run();
         });
     }
-    function loadInitialState(this: any, handleState?: any, onLoaded?: any) {
-        loadStateItems(cardStateEntities(), handleState, 4).then(function (this: any, loadedCount?: any) {
-            if (loadedCount === 0) {
-                setConfigLocked(true, "Reconnecting to device\u2026");
-                showBanner("Reconnecting to device\u2026", "offline");
-                setTimeout(dependencies.connectEvents, 5000);
-                return;
+    function loadInitialState(handleState: (event: unknown) => void, onLoaded?: () => void): Promise<void> {
+        runtime.nativeLayoutActive = true;
+        const pending = Promise.resolve().then(async () => {
+            const nativeLayout = await dependencies.readNativeLayout();
+            if (initialRead !== pending) return;
+            const legacy = nativeLayout === "legacy";
+            runtime.nativeLayoutActive = !legacy;
+            const available = legacy
+                ? (await loadStateItems(cardStateEntities(), handleState, 4, true)) > 0
+                : nativeLayout !== "unavailable" && nativeLayout.deviceProfile === layout.deviceId;
+            if (!available) throw new Error("Could not read the saved configuration.");
+            if (initialRead !== pending) return;
+            onLoaded?.();
+            if (nativeLayout !== "legacy" && nativeLayout !== "unavailable") {
+                dependencies.applyNativeLayout(nativeLayout);
+                handleState({ id: "text-button_order", state: nativeLayout.settings.button_order || "" });
+                handleState({ id: "text-button_on_color", state: nativeLayout.settings.button_on_color || WEB_UI_COLORS.primary });
             }
-            if (onLoaded)
-                onLoaded();
-            clearTimeout(runtime.migrationTimer as any);
-            runtime.migrationTimer = setTimeout(gridMigration.schedule, 5000);
-            clearTimeout(runtime.sliderMigrationTimer as any);
-            runtime.pendingSliderSubpageMigrations = {};
-            loadStateItems(settingsStateEntities(), handleState, 2).then(function (this: any) {
-                loadStateItems(subpageStateEntities(), handleState, 2);
-            });
+            await loadStateItems(settingsStateEntities(), handleState, 2, true);
+            if (legacy) await loadStateItems(subpageStateEntities(), handleState, 2, true);
         });
+        initialRead = pending;
+        // Keep partial reads out of backups and retry through the normal
+        // connection lifecycle. An older failed read cannot reset a newer one.
+        void pending.catch(() => {
+            if (initialRead !== pending) return;
+            setConfigLocked(true, "Reconnecting to device\u2026");
+            showBanner("Reconnecting to device\u2026", "offline");
+            clearTimeout(runtime.migrationTimer as any);
+            runtime.migrationTimer = setTimeout(dependencies.connectEvents, 5000);
+        });
+        return pending.catch(() => {});
+    }
+    async function waitForInitialState(): Promise<void> {
+        if (!initialRead) throw new Error("Configuration is still loading.");
+        let pending: Promise<void>;
+        do {
+            pending = initialRead;
+            try { await pending; }
+            catch (error) { if (pending === initialRead) throw error; }
+        } while (pending !== initialRead);
     }
     function refreshFirmwareVersion(this: any): Promise<void> {
         var pending: any = 13;
@@ -237,6 +268,7 @@ export function createStateLoaderFeature(runtime: UiRuntimeState, layout: Applic
         subpageStateEntities,
         loadStateItems,
         loadInitialState,
+        waitForInitialState,
         refreshFirmwareVersion,
         refreshScreensaverTimeout,
         waitForReboot,

@@ -2,6 +2,7 @@
 """Exercise production camera cache/availability callbacks with host UI doubles."""
 from pathlib import Path
 import re
+import os,shlex
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ source = r'''
 #include <cstdint>
 #include <functional>
 #include <string>
+#include "page_scene_selection.h"
 #include "camera_refresh_policy.h"
 #include "image_pipeline_policy.h"
 uint32_t now_ms = 0;
@@ -38,6 +40,9 @@ using StringRef = std::string;
 namespace artwork_image {
 struct ArtworkImage {
  bool available = true; int released = 0, cancelled = 0;
+ bool animation_needs_reload() const { return false; }
+ uint32_t fit_background_color = 0;
+ void set_fit_background_color(uint32_t color) { fit_background_color = color; }
  bool has_image() { return available; }
  int get_width() { return 320; } int get_height() { return 240; }
  void release() { available = false; ++released; }
@@ -49,18 +54,19 @@ namespace espcontrol { enum class DisplayTakeoverKind { INTERACTIVE }; }
 using Image = esphome::artwork_image::ArtworkImage;
 struct Timer { void *data; uint32_t delay; };
 using lv_timer_t = Timer;
-struct Widget { bool hidden = false; };
+struct Widget { bool hidden = false; uint32_t background = 0; int invalidations = 0; };
 struct Resettable { void reset() {} };
 struct ImageCardCtx {
  bool active = true, media_artwork = false, image_ready = true;
  bool camera_entity_unavailable = false, download_active = false, modal_fit = false;
+ uint32_t fit_background_color = 0;
  bool diagnostics_enabled = false; uint32_t last_modal_request_started_ms = 0;
  uint8_t camera_download_errors = 0, startup_download_errors = 0;
  uint32_t camera_retry_after_ms = 0, next_download_retry_ms = 0;
  uint32_t access_token_request_started_ms = 0;
  uint32_t next_picture_retry_ms = 0, last_download_completed_ms = 0;
  Image *image = nullptr, *modal_image = nullptr;
- Widget *widget = nullptr;
+ Widget *widget = nullptr, *btn = nullptr;
  std::string entity_id = "camera.front", source_url = "snapshot", url = "snapshot";
  std::string modal_url = "snapshot", modal_source_url = "snapshot";
  std::function<void(espcontrol::DisplayTakeoverKind)> end_display_takeover;
@@ -85,6 +91,7 @@ struct ImageCardModalUi {
 struct ImageCardModalCache {
  Image *image = nullptr; std::string entity_id, source_url;
  uint32_t cached_at_ms = 0; bool modal_fit = false; Timer *expiry_timer = nullptr; bool ready = false;
+ uint32_t fit_background_color = 0;
 };
 ImageCardModalUi ui;
 ImageCardModalCache cache;
@@ -137,7 +144,10 @@ constexpr int LV_OBJ_FLAG_HIDDEN = 1;
 bool lv_obj_has_flag(Widget *w, int) { return w->hidden; }
 void lv_obj_move_background(Widget *) {}
 void lv_obj_move_foreground(Widget *) {}
-void lv_obj_invalidate(Widget *) {}
+constexpr int LV_PART_MAIN = 0;
+uint32_t lv_color_hex(uint32_t color) { return color; }
+void lv_obj_set_style_bg_color(Widget *w, uint32_t color, int) { w->background = color; }
+void lv_obj_invalidate(Widget *w) { ++w->invalidations; }
 void image_card_set_widget_source(Widget *, Image *) {}
 void image_card_hide_modal_loading(ImageCardCtx *) { modal_status.clear(); }
 bool image_card_has_separate_modal_image(ImageCardCtx *ctx) { return ctx->modal_image != ctx->image; }
@@ -173,8 +183,9 @@ void image_card_begin_refresh_schedule(ImageCardCtx *ctx) {
  ctx->refresh_schedule.begin(now_ms, false);
 }
 void image_card_apply_downloaded(ImageCardCtx *) { ++recovered; }
-#define ESP_LOGI(...) do {} while(false)
-#define ESP_LOGW(...) do {} while(false)
+template<typename... T> void consume_log(T&&...) {}
+#define ESP_LOGI(...) consume_log(__VA_ARGS__)
+#define ESP_LOGW(...) consume_log(__VA_ARGS__)
 '''
 # Use unchanged production definitions, rather than reproducing their logic.
 for name in ('image_card_startup_retry_active', 'image_card_schedule_picture_retry',
@@ -189,12 +200,18 @@ for name in ('image_card_startup_retry_active', 'image_card_schedule_picture_ret
              'image_card_modal_cache_matches', 'image_card_modal_needs_open_refresh',
              'image_card_apply_entity_state', 'subscribe_image_card_entity_state',
              'image_card_refresh_entity_state',
-             'image_card_hide_modal', 'image_card_apply_modal_downloaded'):
+             'image_card_hide_modal', 'image_card_apply_modal_downloaded',
+             'image_card_refresh_theme'):
     source += definition(name) + '\n'
 # The polling callback checks get_url as well as availability.
 source = source.replace('bool has_image() {', 'std::string get_url() { return "snapshot"; }\n bool has_image() {')
+source = '#include "page_scene_selection.h"\n' + source
 source += definition('image_card_refresh_due')
 source += definition('refresh_visible_image_cards')
+source += 'inline void image_card_refresh_camera_attributes(ImageCardCtx*) { ++pictures; }\n'
+source += definition('refresh_visible_camera_cards')
+source += definition('refresh_image_cards')
+source += 'struct Navigation final : espcontrol::ApplicationSceneNavigation {\n int paints=0, forecasts=0, units=0, image_calls=0; bool all=false;\n void refresh_images(bool value) override {++image_calls;all=value;}\n void refresh_content() override {++paints;}\n void refresh_weather_forecasts() override {++forecasts;}\n void refresh_temperature_unit(bool fahrenheit) override {assert(fahrenheit);++units;}\n bool navigation_ready() const override { return true; }\n bool grid_configured() const override { return true; }\n int subpage_slot() const override { return 0; }\n std::string_view subpage_label() const override { return {}; }\n bool critical_active() const override { return false; }\n bool can_open_modal(std::string_view) const override { return true; }\n bool open_modal(std::string_view) override { return true; }\n bool can_open_subpage(std::string_view) const override { return true; }\n bool open_subpage(std::string_view) override { return true; }\n bool close_subpage() override { return true; }\n bool navigate(std::string_view) override { return true; }\n bool home() override { return true; }\n void close_modal() override {}\n bool open_settings() override { return true; }\n void close_settings() override {}\n void display_takeover() override {}\n void refresh_chrome() override {}\n};\n'
 source += definition('image_card_suspend_pipeline')
 source += definition('image_card_resume_pipeline')
 camera_yaml = (root / 'common/device/screen_camera_screensaver.yaml').read_text()
@@ -230,7 +247,47 @@ bool camera_screensaver_use_sized_request = false;
 void screensaver_download_error() {
 ''' + error_callback + '\n}\n'
 source += r'''
-int main() {
+void legacy_tests() {
+ // Follow runtime palette changes on tiles, open expanded images, and a
+ // retained modal cache. Crop and media artwork remain image-owned.
+ for (bool fit : {false, true}) {
+  for (bool media : {false, true}) {
+   Image tile, expanded;
+   Widget button, tile_widget, expanded_widget;
+   auto &card = contexts[0]; card = {};
+   card.image = &tile; card.modal_image = &expanded;
+   card.btn = &button; card.widget = &tile_widget;
+   card.modal_fit = fit; card.media_artwork = media;
+   ui = {}; ui.active = &card; ui.image_widget = &expanded_widget;
+   cache = {}; cache.image = &expanded;
+   cache.ready = fit && !media; cache.modal_fit = fit;
+   for (uint32_t color : {0x212121u, 0xffffffu, 0x212121u}) {
+    image_card_refresh_theme(color);
+    if (fit && !media) {
+     assert(card.fit_background_color == color && tile.fit_background_color == color);
+     assert(expanded.fit_background_color == color && cache.fit_background_color == color);
+     assert(button.background == color && tile_widget.invalidations > 0);
+     assert(expanded_widget.invalidations > 0);
+    } else {
+     assert(card.fit_background_color == 0 && tile.fit_background_color == 0);
+     assert(expanded.fit_background_color == 0 && button.background == 0);
+     assert(tile_widget.invalidations == 0 && expanded_widget.invalidations == 0);
+    }
+    const int invalidations = tile_widget.invalidations;
+    image_card_refresh_theme(color);
+    assert(tile_widget.invalidations == invalidations);
+    assert(tile.released == 0 && expanded.released == 0);
+    assert(tile.cancelled == 0 && expanded.cancelled == 0);
+   }
+   if (fit && !media) {
+    card.active = false; ui.active = nullptr;
+    image_card_refresh_theme(0xffffff);
+    assert(expanded.fit_background_color == 0xffffff && cache.fit_background_color == 0xffffff);
+    assert(tile.fit_background_color == 0x212121);
+   }
+  }
+ }
+ contexts[0] = {}; ui = {}; cache = {};
  // Pending camera cards leave the startup spinner after its grace period,
  // retry missing HA state, and preserve an already displayed image.
  ImageCardCtx waiting;
@@ -289,6 +346,11 @@ int main() {
  assert(!image_card_modal_needs_open_refresh(&ctx));
  ctx.modal_fit = true; assert(image_card_modal_needs_open_refresh(&ctx));
  ctx.modal_fit = false;
+ ctx.fit_background_color = 0x304860;
+ assert(!image_card_modal_cache_matches(&ctx));
+ cache.fit_background_color = ctx.fit_background_color;
+ assert(image_card_modal_cache_matches(&ctx));
+ ctx.fit_background_color = cache.fit_background_color = 0;
  image_card_schedule_modal_cache_expiry(&modal);
  assert(cache.expiry_timer->delay == 2100);
  now_ms = 75000;
@@ -422,13 +484,71 @@ int main() {
  assert(!camera_screensaver_entity_unavailable && camera_screensaver_show_unavailable.calls == 2);
 }
 '''
+
+# Compile the complete actual platform bridge against a scheduling boundary.
+platform = (root / 'components/espcontrol/page_native_device_platform.h').read_text()
+start = platform.index('  void refresh_camera_metadata(std::string_view entity) override {')
+brace = platform.index('{', start); end = brace + 1; depth = 1
+while depth:
+    depth += (platform[end] == '{') - (platform[end] == '}'); end += 1
+method = platform[start:end].replace(' override', '')
+scope = re.search(r'static constexpr uint32_t SUBSCRIPTION_SCOPE = [^;]+;',
+                  (root / 'components/espcontrol/page_native_scene_state.h').read_text()).group()
+source += r"""
+#include <initializer_list>
+static std::string metadata_entity;
+static std::vector<std::string> metadata_attributes;
+static uint32_t metadata_scope=0;
+void ha_schedule_metadata_refresh(const std::string& entity,
+                                 std::initializer_list<const char*> attributes,uint32_t scope) {
+  metadata_entity=entity;metadata_scope=scope;metadata_attributes.clear();
+  for(auto* attribute:attributes) metadata_attributes.emplace_back(attribute);
+}
+"""
+source += 'struct PageNativeSceneState {' + scope + '};\nstruct MetadataBridge {' + method + '};\n'
+
+source += r"""
+void native_image_dispatch() {
+  MetadataBridge bridge;bridge.refresh_camera_metadata("camera.front");
+  assert(metadata_entity=="camera.front"&&metadata_scope==(1u<<4));
+  assert((metadata_attributes==std::vector<std::string>{"access_token","entity_picture"}));
+  Navigation scene;
+  espcontrol::select_pooled_application();
+  espcontrol::application_scene_navigation()=&scene;
+  const auto old_pictures=pictures;
+  int sampled_visibility=0;
+  image_card_refresh_due([&](){++sampled_visibility;return true;});
+  assert(!sampled_visibility&&pictures==old_pictures);
+  refresh_image_cards();assert(scene.image_calls==1&&scene.all);
+  refresh_visible_image_cards();assert(scene.image_calls==2&&scene.all);
+  refresh_visible_camera_cards();assert(scene.image_calls==3&&!scene.all);
+  image_card_refresh_theme(0xffffff);assert(scene.paints==1);
+  assert(pictures==old_pictures);
+  espcontrol::application_scene_navigation()=nullptr;
+  // Allocation-failed startup never falls back into the retired image bank.
+  refresh_image_cards();refresh_visible_image_cards();refresh_visible_camera_cards();
+  image_card_refresh_theme(0xffffff);image_card_refresh_due();
+  assert(pictures==old_pictures&&scene.image_calls==3&&scene.paints==1);
+}
+int main() {
+#ifndef ESPCONTROL_DEVICE_UI_SLOT_COUNT
+  legacy_tests();
+#endif
+  native_image_dispatch();
+}
+"""
+
 with tempfile.TemporaryDirectory(prefix='camera-feedback-') as temp:
     cpp = Path(temp) / 'test.cpp'
     binary = Path(temp) / 'test'
     cpp.write_text(source)
-    subprocess.run([sys.argv[1] if len(sys.argv) > 1 else 'c++', '-std=c++17',
-                    '-Wall', '-Wextra', '-Werror', '-I', str(root / 'components/artwork_image'),
-                    '-I', str(root / 'components/espcontrol'),
-                    str(cpp), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    profiles = re.findall(r'^#(?:if|elif) defined\((ESPCONTROL_UI_PROFILE_[A-Z0-9_]+)\)',
+                          (root / 'components/espcontrol/device_ui_limits_generated.h').read_text(), re.M)
+    assert profiles
+    for profile in [None, *profiles]:
+        subprocess.run([*shlex.split(os.environ.get('CXX', sys.argv[1] if len(sys.argv) > 1 else 'c++')), '-std=c++17', "-include", str(Path(__file__).with_name("lvgl_flag_stubs.h")),
+                        '-Wall', '-Wextra', '-Werror', '-I', str(root / 'components/artwork_image'),
+                        '-I', str(root / 'components/espcontrol'),
+                        *(['-D' + profile] if profile else []), str(cpp), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 print('Camera cache lifecycle, availability, retry backoff and recovery passed.')

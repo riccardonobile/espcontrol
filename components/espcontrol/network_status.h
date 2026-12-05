@@ -3,9 +3,14 @@
 // =============================================================================
 #pragma once
 
+#include "lvgl_object_flags.h"
+
 #include "button_grid_limits.h"
 #include "display_text.h"
 #include "network_status_layout.h"
+#include "network_status_text.h"
+#include "page_scene_selection.h"
+#include "screen_lock_state.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +33,9 @@ struct NetworkStatusModalUi {
   lv_obj_t *icons[NETWORK_STATUS_CARD_COUNT]{};
   lv_obj_t *labels[NETWORK_STATUS_CARD_COUNT]{};
   int card_count = 0;
+  lv_obj_t *lock_button = nullptr;
+  int grid_columns = 1;
+  int configured_rows = 1;
   lv_obj_t *ip_lbl = nullptr;
   lv_obj_t *wifi_label = nullptr;
   float (*wifi_quality)() = nullptr;
@@ -97,9 +105,9 @@ inline void network_status_update_visibility(lv_obj_t *button,
   if (!button) return;
   if (clock_bar_enabled && network_status_enabled &&
       clock_bar_active_on_button_grid_page(main_page_obj)) {
-    lv_obj_clear_flag(button, LV_OBJ_FLAG_HIDDEN);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(button, false);
   } else {
-    lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(button, true);
   }
 }
 
@@ -113,58 +121,12 @@ inline std::string network_status_ip_address() {
   return espcontrol_i18n(std::string("Not available"));
 }
 
-inline std::string network_status_trim_copy(const std::string &value) {
-  const size_t first = value.find_first_not_of(" \t\r\n");
-  if (first == std::string::npos) return "";
-  const size_t last = value.find_last_not_of(" \t\r\n");
-  return value.substr(first, last - first + 1);
-}
-
-inline bool network_status_is_specific_firmware_version(
-    const std::string &version) {
-  std::string trimmed = network_status_trim_copy(version);
-  const size_t len = trimmed.size();
-  if (len < 6 || (trimmed[0] != 'v' && trimmed[0] != 'V')) return false;
-
-  size_t pos = 1;
-  auto read_number = [&]() -> bool {
-    if (pos >= len ||
-        !std::isdigit(static_cast<unsigned char>(trimmed[pos]))) return false;
-    while (pos < len &&
-           std::isdigit(static_cast<unsigned char>(trimmed[pos]))) ++pos;
-    return true;
-  };
-
-  if (!read_number()) return false;
-  for (int part = 0; part < 2; ++part) {
-    if (pos >= len || trimmed[pos] != '.') return false;
-    ++pos;
-    if (!read_number()) return false;
-  }
-  if (pos == len) return true;
-  if (trimmed[pos] != '-' && trimmed[pos] != '+') return false;
-  ++pos;
-  if (pos == len) return false;
-  while (pos < len) {
-    unsigned char c = static_cast<unsigned char>(trimmed[pos]);
-    if (!std::isalnum(c) && trimmed[pos] != '.' && trimmed[pos] != '-') {
-      return false;
-    }
-    ++pos;
-  }
-  return true;
-}
-
-inline std::string network_status_firmware_label(const std::string &version) {
-  std::string trimmed = network_status_trim_copy(version);
-  if (trimmed.empty() || trimmed == "Version unknown") {
-    return espcontrol_i18n(std::string("Version unknown"));
-  }
-  if (network_status_is_specific_firmware_version(trimmed)) return trimmed;
-  return espcontrol_i18n(std::string("Dev build"));
-}
-
 inline void network_status_hide_modal() {
+  if (espcontrol::pooled_application_selected()) {
+    if (auto *scene = espcontrol::application_scene_navigation())
+      scene->close_settings();
+    return;
+  }
   NetworkStatusModalUi &ui = network_status_modal_ui();
   if (ui.refresh_timer) lv_timer_del(ui.refresh_timer);
   lv_obj_t *overlay = ui.overlay;
@@ -190,9 +152,31 @@ inline void network_status_hide_modal() {
   }
 }
 
+inline void network_status_refresh_lock_button() {
+  auto &ui = network_status_modal_ui();
+  if (!ui.overlay || !ui.lock_button) return;
+  const bool has_pin = espcontrol::screensaver_pin().has_pin();
+  const bool hidden = espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(ui.lock_button);
+  if (hidden == !has_pin) return;
+  if (has_pin) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.lock_button, false);
+  else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(ui.lock_button, true);
+
+  // The optional lock button is last, so hiding it leaves no gap between cards.
+  const int visible_cards = ui.card_count - (has_pin ? 0 : 1);
+  const int rows = network_status_grid_rows(ui.grid_columns, ui.configured_rows, visible_cards);
+  for (int i = 0; i < rows; ++i) ui.rows[i] = LV_GRID_FR(1);
+  ui.rows[rows] = LV_GRID_TEMPLATE_LAST;
+  lv_obj_set_grid_dsc_array(ui.overlay, ui.columns, ui.rows);
+}
+
+inline void network_status_lock_cb(lv_event_t *) {
+  screen_lock_activate();
+}
+
 inline void network_status_refresh_page() {
   auto &ui = network_status_modal_ui();
   if (!ui.overlay) return;
+  network_status_refresh_lock_button();
   if (ui.wifi_label && ui.wifi_quality) {
     const float quality = ui.wifi_quality();
     const std::string label = std::isfinite(quality)
@@ -213,6 +197,11 @@ inline void network_status_open_modal(const std::string &device_name,
                                       const lv_font_t *text_font,
                                       const lv_font_t *icon_font,
                                       float (*wifi_quality)() = nullptr) {
+  if (espcontrol::pooled_application_selected()) {
+    if (auto *scene = espcontrol::application_scene_navigation())
+      scene->open_settings();
+    return;
+  }
   // Settings is explicit navigation: dismiss nested menus and the current
   // modal before saving the underlying page title.
   control_modal_close_nested_menu();
@@ -237,6 +226,7 @@ inline void network_status_open_modal(const std::string &device_name,
   // the reference card may currently have an accent or custom content colour.
   const lv_color_t text_color = lv_color_hex(current_theme().text_primary);
   const lv_coord_t radius = control_modal_card_radius(reference);
+  const bool continuous_corners = card_uses_continuous_corners(reference);
   const lv_coord_t card_pad = reference
                                   ? lv_obj_get_style_pad_top(reference,
                                                              LV_PART_MAIN)
@@ -247,7 +237,7 @@ inline void network_status_open_modal(const std::string &device_name,
   const lv_coord_t top = lv_obj_get_style_pad_top(page, LV_PART_MAIN);
   lv_obj_set_size(ui.overlay, lv_pct(100), lv_obj_get_height(page) - top);
   lv_obj_set_pos(ui.overlay, 0, top);
-  lv_obj_clear_flag(ui.overlay, LV_OBJ_FLAG_SCROLLABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(ui.overlay, false);
   lv_obj_set_style_radius(ui.overlay, 0, LV_PART_MAIN);
   lv_obj_set_style_border_width(ui.overlay, 0, LV_PART_MAIN);
   lv_obj_set_style_bg_opa(ui.overlay, LV_OPA_COVER, LV_PART_MAIN);
@@ -267,6 +257,8 @@ inline void network_status_open_modal(const std::string &device_name,
 
   const int cols = std::max(1, std::min(metrics.cols, MAX_GRID_SLOTS));
   const int configured_rows = std::max(1, std::min(metrics.rows, MAX_GRID_SLOTS));
+  ui.grid_columns = cols;
+  ui.configured_rows = configured_rows;
   const int card_count = NETWORK_STATUS_CARD_COUNT - (wifi_quality ? 0 : 1);
   const int rows = network_status_grid_rows(cols, configured_rows, card_count);
   for (int i = 0; i < cols; ++i) ui.columns[i] = LV_GRID_FR(1);
@@ -277,15 +269,15 @@ inline void network_status_open_modal(const std::string &device_name,
   lv_obj_set_grid_dsc_array(ui.overlay, ui.columns, ui.rows);
 
   const char *labels[] = {espcontrol_i18n("Back"), ip_address.c_str(), "", "",
-                          device_name.c_str()};
+                          device_name.c_str(), espcontrol_i18n("Screen Lock")};
   const char *icons[] = {"\U000F0141", "\U000F0200", "\U000F05A9", "\U000F035B",
-                         "\U000F0200"};
+                         "\U000F0200", find_icon("Lock")};
 
   int visible_index = 0;
   for (int i = 0; i < NETWORK_STATUS_CARD_COUNT; ++i) {
     if (i == NETWORK_STATUS_WIFI_CARD_INDEX && !wifi_quality) continue;
     auto *button = create_grid_card_button(ui.overlay, radius, card_pad,
-                                           label_font, text_color);
+                                           label_font, text_color, continuous_corners);
     const int card_index = ui.card_count++;
     ui.cards[card_index] = button;
     apply_button_colors(button, false, DEFAULT_ACCENT_COLOR, true,
@@ -307,12 +299,18 @@ inline void network_status_open_modal(const std::string &device_name,
     lv_label_set_display_text(slot.text_lbl, labels[i]);
 
     if (i == NETWORK_STATUS_BACK_CARD_INDEX) {
-      lv_obj_add_event_cb(
+      bind_navigation_button_action(
           button, [](lv_event_t *) { network_status_hide_modal(); },
-          LV_EVENT_CLICKED, nullptr);
+          nullptr);
       continue;
     }
-    lv_obj_clear_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    if (i == NETWORK_STATUS_LOCK_CARD_INDEX) {
+      ui.lock_button = button;
+      lv_obj_add_event_cb(button, network_status_lock_cb,
+                          LV_EVENT_CLICKED, nullptr);
+      continue;
+    }
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(button, false);
     if (i == NETWORK_STATUS_IP_CARD_INDEX) {
       ui.ip_lbl = slot.text_lbl;
     } else if (i == NETWORK_STATUS_WIFI_CARD_INDEX) {

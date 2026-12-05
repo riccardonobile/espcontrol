@@ -7,6 +7,7 @@ import {
     normalizeAlarmDelayAnnouncement,
     normalizeAlarmDelayBeepVolume,
     normalizeAlarmDelayFinalCountdown,
+    normalizeClockBarTemperaturePrecision,
     normalizeBrightnessMode,
     normalizeClockBrightness,
     normalizeCoverArtDelay,
@@ -26,14 +27,18 @@ import {
     normalizeScheduleWakeTimeout,
     normalizeScreensaverAction,
     normalizeScreensaverCameraImageMode,
+    normalizeScreensaverCameraDimming,
     normalizeScreensaverDimmedBrightness,
     normalizeTemperatureUnit,
+    normalizeForecastOrder,
     normalizeTimeOfDay,
     normalizeThemeMode,
     normalizeThemeAutoMethod,
     parseThemeSunOffset,
 } from "../model/settings";
 import { syncThemeSettingsUi } from "./theme_settings_ui";
+import { syncCardCurveUi } from "./card_curve_ui";
+import { normalizeCardCurve } from "../model/settings";
 import type { UiRuntimeState } from "./state";
 import type { CoreFeature } from "./core";
 import { languageOptionsWithFallback, syncLanguageSelect } from "./language_state";
@@ -122,6 +127,7 @@ export function createAppStateEventHandlersFeature(
     const createSseHandlers: SseHandlerFactory = () => {
         return {
             "text-button_order": function (this: any, val?: any) {
+                if (state.nativePageSnapshotLoaded || state.nativeHasNestedPages) return;
                 if (gridPreviewBlockedByRotationStartup() || state.screenRotationInitialFallbackActive) {
                     runtime.orderReceived = !!(val && val.trim());
                     state.pendingButtonOrderRaw = val;
@@ -132,6 +138,7 @@ export function createAppStateEventHandlersFeature(
                 applyButtonOrderValue(val);
             },
             "text-button_on_color": function (this: any, val?: any) {
+                if (state.nativePageSnapshotLoaded || state.nativeHasNestedPages) return;
                 state.onColor = val;
                 syncColorUi();
                 renderPreview();
@@ -203,6 +210,10 @@ export function createAppStateEventHandlersFeature(
                 state.alarmDelayFinalCountdown = normalizeAlarmDelayFinalCountdown(val);
                 syncAlarmDelayAudioUi();
             },
+            "number-clock_bar__temperature_precision": function (this: any, val?: any) {
+                state.clockBarTemperaturePrecision = normalizeClockBarTemperaturePrecision(val);
+                syncClockBarUi();
+            },
             "switch-screen__temperature_degree_symbol": function (this: any, val?: any, d?: any) {
                 state.temperatureDegreeSymbolOn = d.value === true || val === "ON";
                 syncClockBarUi();
@@ -237,6 +248,12 @@ export function createAppStateEventHandlersFeature(
                 updateTempPreview();
                 renderPreview();
             },
+            "select-screen__forecast_order": function (this: any, val?: any, d?: any) {
+                state.forecastOrder = normalizeForecastOrder(d.value || val);
+                if (els.setForecastOrder)
+                    els.setForecastOrder.value = state.forecastOrder;
+                renderPreview();
+            },
             "number-screensaver_timeout": function (this: any, val?: any, d?: any) {
                 applyScreensaverTimeoutState(d);
             },
@@ -259,9 +276,18 @@ export function createAppStateEventHandlersFeature(
                 state.coverArtPlaybackControlOn = d.value === true || val === "ON";
                 syncCoverArtScreensaverUi();
             },
+            "switch-screen_saver__cover_art_track_controls": function (this: any, val?: any, d?: any) {
+                state.coverArtTrackControlsOn = d.value === true || val === "ON";
+                syncCoverArtScreensaverUi();
+            },
             "switch-screen_saver__cover_art": function (this: any, val?: any, d?: any) {
                 state.coverArtScreensaverOn = d.value === true || val === "ON";
                 syncCoverArtScreensaverUi();
+            },
+            "switch-screen_saver__show_date": function (this: any, val?: any, d?: any) {
+                state.clockDateSupported = true;
+                state.clockDateOn = d.value === true || val === "ON";
+                syncClockScreensaverControls();
             },
             "switch-screen_saver__clock_overlay": function (this: any, val?: any, d?: any) {
                 state.clockOverlaySupported = true;
@@ -385,6 +411,19 @@ export function createAppStateEventHandlersFeature(
                     if (els.setSsMode)
                         els.setSsMode(getActiveScreensaverMode());
             },
+            "text-screen_saver__sensor_entity": function (val: string) {
+                state.screensaverSensorSupported = true;
+                state.screensaverSensor.entity = val;
+                syncClockScreensaverControls();
+            },
+            "text-screen_saver__sensor_label": function (val: string) {
+                state.screensaverSensor.label = val;
+                syncClockScreensaverControls();
+            },
+            "text-screen_saver__sensor_unit": function (val: string) {
+                state.screensaverSensor.unit = val;
+                syncClockScreensaverControls();
+            },
             "text-screen_saver__camera_entity": function (this: any, val?: any) {
                 state.screensaverCameraSupported = true;
                 state.screensaverCameraEntity = val;
@@ -395,6 +434,13 @@ export function createAppStateEventHandlersFeature(
             "text-screen_saver__photo_metadata_entity": function (this: any, val?: any) {
                 state.screensaverMetadataEntity = val;
                 syncInput(els.setScreensaverMetadata, val);
+            },
+            "number-screen_saver__camera_dimming": function (this: any, val?: any, d?: any) {
+                const value = d?.value ?? val;
+                if (!Number.isFinite(parseFloat(String(value)))) return;
+                state.screensaverCameraDimmingSupported = true;
+                state.screensaverCameraDimming = normalizeScreensaverCameraDimming(value);
+                syncClockScreensaverControls();
             },
             "select-screen_saver__camera_image_mode": function (this: any, val?: any, d?: any) {
                 state.screensaverCameraImageMode = normalizeScreensaverCameraImageMode(d.value || val);
@@ -421,6 +467,13 @@ export function createAppStateEventHandlersFeature(
             "select-screen__theme_mode": function (this: any, val?: any, d?: any) {
                 state.themeMode = normalizeThemeMode(d.value || val);
                 syncThemeSettingsUi(state, runtime);
+                renderPreview();
+            },
+            "select-screen__card_curve": function (val?: any, d?: any) {
+                state.cardCurve = normalizeCardCurve(d.value || val);
+                state.cardCurveSupported = true;
+                syncCardCurveUi(state, runtime);
+                syncPreviewOrientation(true);
                 renderPreview();
             },
             "select-screen__theme_auto_method": function (this: any, val?: any, d?: any) {

@@ -1,4 +1,6 @@
+import { reviewEspControlDraft } from "./application/espcontrol_mcp_review";
 import { resetAwareFetch } from "./api/reset_session";
+import type { CardConfig } from "./contracts/types";
 import * as DeviceConfig from "./device_config";
 import * as Model from "./model";
 import { createDeviceApi } from "./api/device_api";
@@ -68,6 +70,9 @@ import { createButtonSettingsFeature, type ButtonSettingsFeature } from "./appli
 import { createPreviewGridPlacementFeature } from "./application/preview_grid_placement";
 import { createPreviewContextMenuFeature, type PreviewContextMenuFeature } from "./application/preview_context_menu";
 import { createPreviewClipboardFeature } from "./application/preview_clipboard";
+import { createNativePageTransfersFeature, validatePageTransferCards } from "./application/native_page_transfers";
+import { pageDepth } from "./model/page_keys";
+import { panelPageDocumentDepth } from "./model/panel_config_conversion";
 import { createPreviewInteractionsFeature, type PreviewInteractionsFeature } from "./application/preview_interactions";
 import { createCardEditorDraftController } from "./features/card_editor_draft_controller";
 import { createCardEditorValidationController } from "./features/card_editor_validation_controller";
@@ -96,10 +101,13 @@ import { createAppStateEventHandlersFeature } from "./application/app_state_even
 import { createAppEventsFeature, type AppEventsFeature } from "./application/app_events";
 import { createAppFeature, type AppFeature } from "./application/app";
 import { startApp } from "./application/app_start";
+import { createNativePageEditorFeature } from "./application/native_page_editor";
 import { createReconnectController } from "./features/reconnect";
 import { registerActionCardTypes } from "./cards/action";
 import { registerAlarmCardTypes } from "./cards/alarm";
 import { registerTimerCardTypes } from "./cards/timer";
+import { registerFlightsCardTypes } from "./cards/flights";
+import { registerPowerCardTypes } from "./cards/power";
 import { registerCalendarCardTypes } from "./cards/calendar";
 import { registerClimateCardTypes } from "./cards/climate";
 import { registerClockCardTypes } from "./cards/clock";
@@ -117,6 +125,7 @@ import { registerLockCardTypes } from "./cards/lock";
 import { registerMediaCardTypes } from "./cards/media";
 import { registerPresenceCardTypes } from "./cards/presence";
 import { registerPushCardTypes } from "./cards/push";
+import { registerScreensaverCardTypes } from "./cards/screensaver";
 import { registerScreenLockCardTypes } from "./cards/screen_lock";
 import { registerSensorCardTypes } from "./cards/sensor";
 import { registerSliderCardTypes } from "./cards/slider";
@@ -153,6 +162,8 @@ function registerCards(context: ApplicationContext) {
   registerActionCardTypes(registry, context.configuration.confirmationOptions, context.controllers.entityState, fields, cardUi);
   registerAlarmCardTypes(registry, context.configuration.accessClimateAlarm, context.controllers.renderQueue, fields, cardUi);
   registerTimerCardTypes(registry);
+  registerFlightsCardTypes(registry, cardUi);
+  registerPowerCardTypes(registry, fields);
   registerCalendarCardTypes(registry, context.configuration.dateTimeOptions, fields);
   registerClimateCardTypes(
     registry,
@@ -190,10 +201,11 @@ function registerCards(context: ApplicationContext) {
   registerLawnMowerCardTypes(registry, context.configuration.robotOptions, fields, cardUi);
   const lightCards = registerLightTemperatureCardTypes(registry, context.configuration.modalTabs, fields, cardUi);
   registerLockCardTypes(registry, context.configuration.lockOptions, fields, cardUi);
-  registerMediaCardTypes(registry, context.configuration.mediaOptions, context.device.id, fields, context.controllers.settingsUi, cardUi);
+  registerMediaCardTypes(registry, context.configuration.mediaOptions, context.configuration.modalTabs, context.device.id, fields, context.controllers.settingsUi, cardUi);
   registerPresenceCardTypes(registry, context.configuration.options, fields);
   registerPushCardTypes(registry, fields);
-  registerScreenLockCardTypes(registry, fields);
+  registerScreenLockCardTypes(registry, fields, context.dom.document, context.dom.fetch);
+  registerScreensaverCardTypes(registry, fields);
   registerSensorCardTypes(registry, context.configuration.options, fields, cardUi);
   registerSliderCardTypes(registry, context.configuration.modalTabs, lightCards, fields, context.controllers.settingsUi);
   registerSubpageCardTypes(registry, context.configuration.codec, context.core, context.controllers.selection, fields, cardUi);
@@ -378,10 +390,15 @@ function composeApplicationContext(): ApplicationContext {
     normalizeHexColor: (value, fallback) => Model.normalizeHexColor(value, fallback),
     showBanner: shell.showBanner,
     delay: (callback, milliseconds) => dom.schedule(callback, milliseconds),
+    saved: document => {
+      state.nativeHasNestedPages = panelPageDocumentDepth(document) > 1;
+      state.nativePanelDocument = { ...document, buttons: { ...document.buttons }, subpages: { ...document.subpages }, settings: { ...document.settings } };
+    },
   }, dom.fetch);
   const configurationPersistence = createConfigPersistenceFeature(nativePanelConfig, runtime, layout, entityState, shell);
   const cards = createCardRegistry();
-  const iconPicker = createButtonSettingsIconPickerFeature(dom.document, () => preview.render());
+  const iconPicker = createButtonSettingsIconPickerFeature(dom.document, () => preview.render(),
+    () => nativePanelConfig.customIcons());
   const renderQueue = createButtonSettingsRenderQueueFeature(runtime, {
     document: dom.document,
     requestFrame: (callback) => requestAnimationFrame(callback),
@@ -497,7 +514,7 @@ function composeApplicationContext(): ApplicationContext {
   const clockBarPostApi = createClockBarPostApiFeature(entityState, requestApi);
   configurationPersistence.connectRequestApi(requestApi);
   configurationCodec.connectRequestApi(requestApi);
-  const grid = createGridFeature(configurationCodec, runtime, layout, entityState, requestApi, renderQueue);
+  const grid = createGridFeature(configurationCodec, runtime, layout, entityState, requestApi, renderQueue, () => nativePanelConfig.markLocalEdit());
   fields = createControlsFieldsFeature(cards, configurationOptions, shell, requestApi);
   const placement = createPreviewGridPlacementFeature({
     controller: previewPlacement,
@@ -524,6 +541,11 @@ function composeApplicationContext(): ApplicationContext {
     {
       subpageEntityKeys: configurationPersistence.subpageEntityKeys,
       connectEvents: () => appEvents.connect(),
+      readNativeLayout: () => nativePanelConfig.client?.readDocument() ?? Promise.resolve("legacy"),
+      applyNativeLayout: (document) => {
+        configEvents.applyNativeLayout(document);
+        systemSection.syncAiLayoutAccessBadge(document);
+      },
     },
   );
   const clockBar = createClockBarController();
@@ -536,6 +558,7 @@ function composeApplicationContext(): ApplicationContext {
     postText: (name, value) => requestApi.postText(name, value),
     updateTemperaturePreview: () => statusPreview.updateTempPreview(),
     updateItemUi: () => statusPreview.updateClockBarItemUi(),
+    postTemperaturePrecision: (value) => clockBarPostApi.postClockBarTemperaturePrecision(value),
     postTemperatureDegreeSymbol: (value) => clockBarPostApi.postTemperatureDegreeSymbol(value),
     isTemperatureItem: (item) => statusPreview.isClockBarTemperatureItem(item),
     postTime: (value) => clockBarPostApi.postClockBarTime(value),
@@ -619,7 +642,23 @@ function composeApplicationContext(): ApplicationContext {
     grid,
     selection,
   });
+  const nativeTransfers = createNativePageTransfersFeature({
+    native: nativePanelConfig, editor: () => nativePages, layout, api: requestApi, grid, shell,
+    validate: (entries, target, moving) => {
+      let images = 0;
+      const checkCard = (button: CardConfig, inSubpage: boolean) => {
+        const definition = cards.definitions[button.type || ""];
+        if (!definition || preview.configDisabled(button) || (inSubpage && !preview.registryValue(definition, "allowInSubpage", false)))
+          throw new Error("A copied card is not supported on this page.");
+        if (imageConfigurationOptions.isImageCard(button)) ++images;
+      };
+      validatePageTransferCards(entries, target, configurationCodec, checkCard);
+      if (!moving && !imageConfigurationOptions.canAddImageCards(images))
+        throw new Error(imageConfigurationOptions.imageSlotCapacityMessage());
+    },
+  });
   const clipboard = createPreviewClipboardFeature({
+    nativeTransfers,
     configPersistence: configurationPersistence,
     document: dom.document,
     layout,
@@ -638,6 +677,7 @@ function composeApplicationContext(): ApplicationContext {
     emptyButtonConfig: () => interactions.emptyButtonConfig(),
   });
   contextMenu = createPreviewContextMenuFeature({
+    configPersistence: configurationPersistence,
     document: dom.document,
     window: dom.window,
     layout,
@@ -656,12 +696,12 @@ function composeApplicationContext(): ApplicationContext {
     openVoiceServicesSettings: () => settingsHelpers.openVoiceServicesSettings(),
     addSlot: (position) => interactions.addSlot(position),
     addSubpageSlot: (position) => interactions.addSubpageSlot(position),
-    duplicateButton: (slot) => interactions.duplicateButton(slot),
-    duplicateSubpageButton: (slot) => interactions.duplicateSubpageButton(slot),
+    duplicateCards: (slots) => interactions.duplicateCards(slots),
     deleteSlot: (slot) => interactions.deleteSlot(slot),
     deleteButtons: (slots) => interactions.deleteButtons(slots),
   });
   interactions = createPreviewInteractionsFeature({
+    nativeTransfers,
     cardEditorDraft,
     configPersistence: configurationPersistence,
     layout,
@@ -686,6 +726,12 @@ function composeApplicationContext(): ApplicationContext {
     shell, requestApi, grid, iconPicker, selection, preview, interactions, fields,
   );
   const configEvents = createAppConfigEventsFeature(configurationPersistence, configurationCodec, layout, renderQueue);
+  const nativePages = createNativePageEditorFeature({ native: nativePanelConfig, codec: configurationCodec, layout, runtime,
+    document: dom.document, shell, closeSettings: selection.closeSettings,
+    render: () => { preview.render(); buttonSettings.render(); appearance.syncColorUi(); },
+    canApply: () => !grid.hasPendingMainGridSave(),
+  });
+  configurationCodec.connectNativePageRefresh(() => nativePages.refresh());
   const stateEventHandlers = createAppStateEventHandlersFeature(
     runtime,
     core,
@@ -811,6 +857,7 @@ function composeApplicationContext(): ApplicationContext {
   });
   const backupApplication = createAppBackupFeature({
     identity,
+    waitForInitialState: () => stateLoader.waitForInitialState(),
     layout,
     backupExport,
     backupImport,
@@ -862,6 +909,7 @@ function composeApplicationContext(): ApplicationContext {
     shell,
     stateLoader,
     gridMigration,
+    nativePages,
   );
   publicFirmwareInstall = createPublicFirmwareInstallFeature(
     deviceApi,
@@ -886,6 +934,7 @@ function composeApplicationContext(): ApplicationContext {
   );
   const systemSection = createSettingsSystemSectionFeature({
     buildIdentityCard: identity.buildCard,
+    nativePanelConfig,
     exportBackup: backupApplication.exportConfig,
     importBackup: backupApplication.importConfig,
   }, runtime, firmwareVersion, firmwareUpdate, c6Firmware, shell, requestApi,
@@ -1002,7 +1051,12 @@ function startEspControl(): void {
   // session even though the API becomes available a few seconds later.
   const discoverNativeCards = () => {
     void context.configuration.native.waitForDiscovery().then((result) => {
-      if (result === true) context.controllers.buttonSettings.render();
+      if (result === true) {
+        void context.configuration.codec.refreshNativePages();
+        context.controllers.buttonSettings.render();
+        const draftId = new URL(context.dom.window.location.href).searchParams.get("espcontrol");
+        if (draftId && /^[a-f0-9]{32}$/.test(draftId)) void reviewEspControlDraft(context, draftId);
+      }
     });
   };
   if (context.dom.document.readyState === "loading") {

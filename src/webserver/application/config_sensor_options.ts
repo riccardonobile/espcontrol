@@ -1,3 +1,5 @@
+import { preserveCardColorOptions } from "../model/config_primitives";
+import { normalizeSensorColorOptions } from "../model/sensor_threshold_colors";
 import type { CardRegistry } from "./card_registry";
 import {
     configOptionEnabled,
@@ -156,6 +158,7 @@ export function createConfigSensorOptionsFeature(cardRegistry: CardRegistry) {
             cardContractOptionSupportedFor("sensor", SENSOR_ACTIVE_COLOR_OPTION, { precision: precision })) {
             out = setConfigOption(out, SENSOR_ACTIVE_COLOR_OPTION, true);
         }
+        out = normalizeSensorColorOptions(options, precision, out);
         if (precision === "text" && configOptionEnabled(options, SENSOR_STATE_LABELS_OPTION)) {
             out = setConfigOption(out, SENSOR_STATE_LABELS_OPTION, true);
             out = setConfigOptionValue(out, SENSOR_STATE_INPUT_OPTION, configOptionValue(options, SENSOR_STATE_INPUT_OPTION) || legacySensorStateInput(options));
@@ -165,7 +168,7 @@ export function createConfigSensorOptionsFeature(cardRegistry: CardRegistry) {
         }
         if (precision === "time")
             out = setConfigOptionValue(out, SENSOR_TIME_UNIT_OPTION, normalizeSensorTimeUnit(configOptionValue(options, SENSOR_TIME_UNIT_OPTION)));
-        return out;
+        return preserveCardColorOptions(options, out);
     }
     function normalizeDateTimeOptions(this: any, type?: any, options?: any, precision?: any) {
         var out = "";
@@ -179,7 +182,7 @@ export function createConfigSensorOptionsFeature(cardRegistry: CardRegistry) {
         if (type === "clock" && configOptionEnabled(options, "center_clock")) {
             out = setConfigOption(out, "center_clock", true);
         }
-        return out;
+        return preserveCardColorOptions(options, out);
     }
     function normalizeDoorWindowSubtype(this: any, value?: any) {
         value = String(value || "").trim();
@@ -206,7 +209,7 @@ export function createConfigSensorOptionsFeature(cardRegistry: CardRegistry) {
         if (configOptionEnabled(options, SENSOR_ACTIVE_COLOR_OPTION)) {
             out = setConfigOption(out, SENSOR_ACTIVE_COLOR_OPTION, true);
         }
-        return out;
+        return preserveCardColorOptions(options, out);
     }
     function presenceActiveColorEnabled(this: any, b?: any) {
         return !!(b && b.type === "presence" &&
@@ -223,7 +226,7 @@ export function createConfigSensorOptionsFeature(cardRegistry: CardRegistry) {
         if (configOptionEnabled(options, SENSOR_ACTIVE_COLOR_OPTION)) {
             out = setConfigOption(out, SENSOR_ACTIVE_COLOR_OPTION, true);
         }
-        return out;
+        return preserveCardColorOptions(options, out);
     }
     return {
         sensorCardLocalSource,

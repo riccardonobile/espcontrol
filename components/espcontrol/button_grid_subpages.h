@@ -1,5 +1,11 @@
 #pragma once
 
+#ifndef ESPCONTROL_SUBPAGE_PARSER_ONLY
+#include "lvgl_object_flags.h"
+#endif
+
+#include "button_grid_order_parser.h"
+
 // Internal implementation detail for button_grid.h. Include button_grid.h from device YAML.
 
 // ── Subpage helpers ───────────────────────────────────────────────────
@@ -51,6 +57,10 @@ inline std::string decode_compact_subpage_field(const std::string &value, size_t
 }
 
 inline SubpageBtn normalize_subpage_btn(SubpageBtn b) {
+  // Shared colours must survive the card-specific option cleanup below.
+  const std::string card_colors = card_color_options_normalized(b.options);
+  b.options = options_without_card_colors(b.options);
+  normalize_saved_config_power(b, espcontrol::power::normalize_options);
   if (brightness_slider_type(b.type) && !b.sensor.empty()) b.sensor.clear();
   if (fan_card_type(b.type)) {
     b.sensor.clear();
@@ -69,7 +79,7 @@ inline SubpageBtn normalize_subpage_btn(SubpageBtn b) {
     b.precision = "tomorrow";
     if (b.label == "Weather") b.label.clear();
   }
-  if (b.type == "weather" && !card_runtime_weather_forecast_precision(b.precision)) {
+  if (b.type == "weather" && b.precision != "wind" && b.precision != "rainfall" && !weather_metric_mode(b.precision) && !card_runtime_weather_forecast_precision(b.precision)) {
     b.precision.clear();
   }
   if (b.type == "media") {
@@ -86,17 +96,17 @@ inline SubpageBtn normalize_subpage_btn(SubpageBtn b) {
                b.sensor != "playlist") {
       b.sensor = "play_pause";
     }
-    if (b.sensor == "previous" && b.label == "Skip Previous") b.label = "Previous";
-    if (b.sensor == "next" && b.label == "Skip Next") b.label = "Next";
+    if (b.sensor == "previous" && b.label == "Skip Previous") b.label = espcontrol_i18n("Previous");
+    if (b.sensor == "next" && b.label == "Skip Next") b.label = espcontrol_i18n("Next");
     if (b.sensor == "volume") {
-      if (b.label.empty() || b.label == "Media") b.label = "Volume";
+      if (b.label.empty() || b.label == "Media") b.label = espcontrol_i18n("Volume");
       b.icon = "Auto";
     }
     if (b.sensor == "playlist") {
-      if (b.label.empty() || b.label == "Media") b.label = "Playlist";
+      if (b.label.empty() || b.label == "Media") b.label = espcontrol_i18n("Playlist");
       if (b.icon.empty() || b.icon == "Auto") b.icon = "Music";
     }
-    if (b.sensor == "position" && (b.label.empty() || b.label == "Track")) b.label = "Position";
+    if (b.sensor == "position" && (b.label.empty() || b.label == "Track")) b.label = espcontrol_i18n("Position");
     if (b.sensor == "now_playing") {
       b.precision = (b.precision == "progress" || b.precision == "play_pause") ? b.precision : "";
     } else if (b.sensor == "cover_art") {
@@ -147,10 +157,12 @@ inline SubpageBtn normalize_subpage_btn(SubpageBtn b) {
     b.precision.clear();
     b.icon_on.clear();
     b.options = alarm_card_options_normalized(b.options);
-    if (b.label.empty()) {
-      if (b.sensor == "home") b.label = "Arm Home";
-      else if (b.sensor == "disarm") b.label = "Disarm";
-      else b.label = "Arm Away";
+    const char *label_key = b.sensor == "home" ? "arm_home"
+      : b.sensor == "night" ? "arm_night"
+      : b.sensor == "vacation" ? "arm_vacation"
+      : b.sensor == "disarm" ? "disarm" : "arm_away";
+    if (b.label.empty() || b.label == espcontrol_i18n_key_en(label_key)) {
+      b.label = espcontrol_i18n_key(label_key);
     }
     if (b.icon.empty() || b.icon == "Auto" || alarm_action_legacy_icon_name(b.sensor, b.icon)) {
       b.icon = alarm_action_icon_name(b.sensor);
@@ -221,12 +233,16 @@ inline SubpageBtn normalize_subpage_btn(SubpageBtn b) {
       b.type != "webhook" && b.type != "wifi_qr" && b.type != "wifi_qr_card" &&
       b.type != "sensor" && b.type != "door_window" && b.type != "presence" &&
       b.type != "subpage" && b.type != "light_control" && b.type != "media" &&
-      b.type != "image" &&
+      b.type != "image" && b.type != "power" && b.type != "weather" &&
       !fan_card_type(b.type) && !card_large_numbers_supported(p)) {
     b.options.clear();
   }
   if (b.type == "sensor") {
     b.options = sensor_card_options_normalized(b.options, b.precision);
+  }
+  if (!card_colors.empty()) {
+    if (!b.options.empty()) b.options += ",";
+    b.options += card_colors;
   }
   return b;
 }
@@ -288,14 +304,164 @@ inline std::vector<SubpageBtn> parse_subpage_config(const std::string &sp_cfg) {
   return btns;
 }
 
+// Extract the order string (everything before the first pipe) from subpage config
+inline std::string get_subpage_order(const std::string &sp_cfg) {
+  if (sp_cfg.empty()) return "";
+  size_t start = sp_cfg[0] == '~' ? 1 : 0;
+  size_t pe = sp_cfg.find('|', start);
+  if (pe == std::string::npos) return sp_cfg.substr(start);
+  return sp_cfg.substr(start, pe - start);
+}
+
+inline bool subpage_back_token_span(const std::string &order_str, size_t start, size_t end, char &suffix,
+                                    size_t *label_start = nullptr) {
+  while (start < end && std::isspace(static_cast<unsigned char>(order_str[start]))) start++;
+  while (end > start && std::isspace(static_cast<unsigned char>(order_str[end - 1]))) end--;
+  size_t eq = order_str.find('=', start);
+  size_t base_end = (eq == std::string::npos || eq > end) ? end : eq;
+  while (base_end > start && std::isspace(static_cast<unsigned char>(order_str[base_end - 1]))) base_end--;
+  size_t len = base_end - start;
+  if (len < 1 || len > 2 || order_str[start] != 'B') return false;
+  suffix = len == 2 ? order_str[start + 1] : '\0';
+  if (suffix != '\0' && !grid_token_has_span_suffix(suffix)) return false;
+  if (label_start) *label_start = (eq == std::string::npos || eq >= end) ? std::string::npos : eq + 1;
+  return true;
+}
+
+inline std::string get_subpage_back_custom_label(const std::string &order_str) {
+  if (order_str.empty()) return std::string{};
+  size_t st = 0;
+  while (st <= order_str.length()) {
+    size_t cm = order_str.find(',', st);
+    if (cm == std::string::npos) cm = order_str.length();
+    if (cm > st) {
+      char suffix = '\0';
+      size_t label_start = std::string::npos;
+      if (subpage_back_token_span(order_str, st, cm, suffix, &label_start)) {
+        if (label_start != std::string::npos) {
+          size_t label_end = order_str.find(':', label_start);
+          if (label_end == std::string::npos || label_end > cm) label_end = cm;
+          std::string label = decode_compact_subpage_field(order_str, label_start, label_end - label_start);
+          return label.empty() ? std::string{} : label;
+        }
+        return std::string{};
+      }
+    }
+    st = cm + 1;
+  }
+  return std::string{};
+}
+
+inline std::string get_subpage_back_label(const std::string &order_str) {
+  const std::string label = get_subpage_back_custom_label(order_str);
+  return label.empty() ? espcontrol_i18n(std::string("Back")) : label;
+}
+
+// A colour suffix follows the encoded label: B=Return%3AHome:FF8C00.
+inline std::string get_subpage_back_color(const std::string &order_str) {
+  size_t start = 0;
+  while (start < order_str.size()) {
+    size_t end = order_str.find(',', start);
+    if (end == std::string::npos) end = order_str.size();
+    char suffix = '\0';
+    size_t label_start = std::string::npos;
+    if (subpage_back_token_span(order_str, start, end, suffix, &label_start)) {
+      if (label_start == std::string::npos) return "";
+      const size_t separator = order_str.find(':', label_start);
+      if (separator == std::string::npos || separator >= end) return "";
+      return normalize_card_color_value(order_str.substr(separator + 1, end - separator - 1));
+    }
+    start = end + 1;
+  }
+  return "";
+}
+
+// Subpage grid layout with support for a back button token ("B")
+struct SubpageOrder {
+  int positions[MAX_GRID_SLOTS] = {};
+  int row_span[MAX_GRID_SLOTS] = {};
+  int col_span[MAX_GRID_SLOTS] = {};
+  int back_pos = 0;
+  int back_row_span = 1;
+  int back_col_span = 1;
+  bool has_back_token = false;
+};
+
+inline void parse_subpage_order(const std::string &order_str, int num_slots, int num_btns,
+                                SubpageOrder &result) {
+  int slot_limit = bounded_grid_slots(num_slots);
+  int btn_limit = bounded_grid_slots(num_btns);
+  for (int i = 0; i < MAX_GRID_SLOTS; i++) {
+    result.row_span[i] = 1;
+    result.col_span[i] = 1;
+  }
+  if (order_str.empty()) return;
+  size_t gp2 = 0, st2 = 0;
+  while (st2 <= order_str.length() && gp2 < (size_t)slot_limit) {
+    size_t cm = order_str.find(',', st2);
+    if (cm == std::string::npos) cm = order_str.length();
+    if (cm > st2) {
+      char back_suffix = '\0';
+      if (subpage_back_token_span(order_str, st2, cm, back_suffix)) {
+        result.back_pos = gp2;
+        grid_token_spans(back_suffix, result.back_row_span, result.back_col_span);
+        result.has_back_token = true;
+      } else {
+        size_t token_end = cm;
+        int row_span = 1, col_span = 1;
+        while (token_end > st2 && std::isspace(static_cast<unsigned char>(order_str[token_end - 1]))) {
+          token_end--;
+        }
+        if (token_end > st2 && grid_token_has_span_suffix(order_str[token_end - 1])) {
+          grid_token_spans(order_str[token_end - 1], row_span, col_span);
+          token_end--;
+        }
+        int v = parse_positive_int_span(order_str, st2, token_end);
+        if (v >= 1 && v <= btn_limit) {
+          result.positions[gp2] = v;
+          result.row_span[v - 1] = row_span;
+          result.col_span[v - 1] = col_span;
+        }
+      }
+    }
+    gp2++;
+    st2 = cm + 1;
+  }
+}
+
+inline void normalize_subpage_order_spans(SubpageOrder &order, int num_slots,
+                                          int cols) {
+  int slot_limit = bounded_grid_slots(num_slots);
+  if (order.has_back_token) {
+    normalize_grid_span_for_position(order.back_pos, slot_limit, cols,
+                                     order.back_row_span,
+                                     order.back_col_span);
+  }
+  for (int position = 0; position < slot_limit; position++) {
+    int button_index = order.positions[position];
+    if (button_index < 1 || button_index > MAX_GRID_SLOTS) continue;
+    int rendered_position = order.has_back_token ? position : position + 1;
+    if (rendered_position >= slot_limit) {
+      order.positions[position] = 0;
+      continue;
+    }
+    int &row_span = order.row_span[button_index - 1];
+    int &col_span = order.col_span[button_index - 1];
+    normalize_grid_span_for_position(rendered_position, slot_limit, cols,
+                                     row_span, col_span);
+  }
+}
+
+
 #ifndef ESPCONTROL_SUBPAGE_PARSER_ONLY
 
 inline lv_obj_t *create_grid_card_button(lv_obj_t *parent, lv_coord_t radius,
                                          lv_coord_t pad,
                                          const lv_font_t *label_font,
-                                         lv_color_t text_color) {
+                                         lv_color_t text_color,
+                                         bool continuous_corners = false) {
   lv_obj_t *btn = lv_btn_create(parent);
-  lv_obj_set_style_radius(btn, radius, LV_PART_MAIN);
+  apply_grid_card_corners(btn, radius, continuous_corners);
   lv_obj_set_style_pad_all(btn, pad, LV_PART_MAIN);
   if (label_font) lv_obj_set_style_text_font(btn, label_font, LV_PART_MAIN);
   lv_obj_set_style_text_color(btn, text_color, LV_PART_MAIN);
@@ -312,9 +478,9 @@ inline lv_obj_t *create_card_sensor_container(lv_obj_t *parent,
   lv_obj_t *container = lv_obj_create(parent);
   lv_obj_set_align(container, LV_ALIGN_TOP_LEFT);
   lv_obj_set_size(container, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-  lv_obj_clear_flag(container, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_clear_flag(container, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(container, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_SCROLLABLE>(container, false);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(container, true);
   lv_obj_set_style_bg_opa(container, LV_OPA_TRANSP, LV_PART_MAIN);
   lv_obj_set_style_border_width(container, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(container, 0, LV_PART_MAIN);
@@ -364,6 +530,16 @@ inline BtnSlot create_dynamic_card_slot(lv_obj_t *btn,
   lv_obj_align(slot.text_lbl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
   configure_button_label_wrap(slot.text_lbl);
 
+  slot.secondary_lbl = lv_label_create(btn);
+  if (label_font) lv_obj_set_style_text_font(slot.secondary_lbl, label_font, LV_PART_MAIN);
+  lv_obj_set_style_text_color(slot.secondary_lbl, text_color, LV_PART_MAIN);
+  lv_obj_set_style_text_opa(slot.secondary_lbl, LV_OPA_70, LV_PART_MAIN);
+  lv_label_set_display_text(slot.secondary_lbl, "");
+  lv_label_set_long_mode(slot.secondary_lbl, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(slot.secondary_lbl, lv_pct(100));
+  lv_obj_align(slot.secondary_lbl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+  lv_obj_add_flag(slot.secondary_lbl, LV_OBJ_FLAG_HIDDEN);
+
   slot.subpage_lbl = lv_label_create(btn);
   const lv_font_t *chevron_font = subpage_icon_font ? subpage_icon_font : icon_font;
   if (chevron_font) lv_obj_set_style_text_font(slot.subpage_lbl, chevron_font, LV_PART_MAIN);
@@ -371,66 +547,20 @@ inline BtnSlot create_dynamic_card_slot(lv_obj_t *btn,
   lv_obj_set_style_text_opa(slot.subpage_lbl, LV_OPA_50, LV_PART_MAIN);
   lv_label_set_display_text(slot.subpage_lbl, "\U000F0142");
   lv_obj_align(slot.subpage_lbl, LV_ALIGN_BOTTOM_RIGHT, 0, 2);
-  lv_obj_add_flag(slot.subpage_lbl, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.subpage_lbl, true);
   return slot;
 }
 
-// Extract the order string (everything before the first pipe) from subpage config
-inline std::string get_subpage_order(const std::string &sp_cfg) {
-  if (sp_cfg.empty()) return "";
-  size_t start = sp_cfg[0] == '~' ? 1 : 0;
-  size_t pe = sp_cfg.find('|', start);
-  if (pe == std::string::npos) return sp_cfg.substr(start);
-  return sp_cfg.substr(start, pe - start);
+// Shared visual setup for native subpage-return cards. Navigation is supplied
+// by the owner (screen return or closing a detail view).
+inline void setup_subpage_back_card(BtnSlot &slot, const DisplayProfile &display,
+                                     const std::string &label) {
+  display_apply_main_width(slot.icon_lbl, display);
+  display_apply_slot_text_width(slot, display);
+  lv_label_set_display_text(slot.icon_lbl, "\U000F0141");
+  lv_label_set_display_text(slot.text_lbl, label.c_str());
+  configure_button_label_wrap(slot.text_lbl);
 }
-
-inline bool subpage_back_token_span(const std::string &order_str, size_t start, size_t end, char &suffix,
-                                    size_t *label_start = nullptr) {
-  while (start < end && std::isspace(static_cast<unsigned char>(order_str[start]))) start++;
-  while (end > start && std::isspace(static_cast<unsigned char>(order_str[end - 1]))) end--;
-  size_t eq = order_str.find('=', start);
-  size_t base_end = (eq == std::string::npos || eq > end) ? end : eq;
-  while (base_end > start && std::isspace(static_cast<unsigned char>(order_str[base_end - 1]))) base_end--;
-  size_t len = base_end - start;
-  if (len < 1 || len > 2 || order_str[start] != 'B') return false;
-  suffix = len == 2 ? order_str[start + 1] : '\0';
-  if (suffix != '\0' && !grid_token_has_span_suffix(suffix)) return false;
-  if (label_start) *label_start = (eq == std::string::npos || eq >= end) ? std::string::npos : eq + 1;
-  return true;
-}
-
-inline std::string get_subpage_back_label(const std::string &order_str) {
-  if (order_str.empty()) return espcontrol_i18n(std::string("Back"));
-  size_t st = 0;
-  while (st <= order_str.length()) {
-    size_t cm = order_str.find(',', st);
-    if (cm == std::string::npos) cm = order_str.length();
-    if (cm > st) {
-      char suffix = '\0';
-      size_t label_start = std::string::npos;
-      if (subpage_back_token_span(order_str, st, cm, suffix, &label_start)) {
-        if (label_start != std::string::npos) {
-          std::string label = decode_compact_subpage_field(order_str, label_start, cm - label_start);
-          return label.empty() ? espcontrol_i18n(std::string("Back")) : label;
-        }
-        return espcontrol_i18n(std::string("Back"));
-      }
-    }
-    st = cm + 1;
-  }
-  return espcontrol_i18n(std::string("Back"));
-}
-
-// Subpage grid layout with support for a back button token ("B")
-struct SubpageOrder {
-  int positions[MAX_GRID_SLOTS] = {};
-  int row_span[MAX_GRID_SLOTS] = {};
-  int col_span[MAX_GRID_SLOTS] = {};
-  int back_pos = 0;
-  int back_row_span = 1;
-  int back_col_span = 1;
-  bool has_back_token = false;
-};
 
 inline void subscribe_subpage_parent_indicator(
     const std::string &entity_id,
@@ -518,69 +648,4 @@ inline void subscribe_climate_subpage_parent_indicator(
 }
 
 // Parse subpage order CSV; "B"/"Bd"/"Bw"/"Bb"/"Bt"/"Bx" tokens mark the back button position
-inline void parse_subpage_order(const std::string &order_str, int num_slots, int num_btns,
-                                SubpageOrder &result) {
-  int slot_limit = bounded_grid_slots(num_slots);
-  int btn_limit = bounded_grid_slots(num_btns);
-  for (int i = 0; i < MAX_GRID_SLOTS; i++) {
-    result.row_span[i] = 1;
-    result.col_span[i] = 1;
-  }
-  if (order_str.empty()) return;
-  size_t gp2 = 0, st2 = 0;
-  while (st2 <= order_str.length() && gp2 < (size_t)slot_limit) {
-    size_t cm = order_str.find(',', st2);
-    if (cm == std::string::npos) cm = order_str.length();
-    if (cm > st2) {
-      char back_suffix = '\0';
-      if (subpage_back_token_span(order_str, st2, cm, back_suffix)) {
-        result.back_pos = gp2;
-        grid_token_spans(back_suffix, result.back_row_span, result.back_col_span);
-        result.has_back_token = true;
-      } else {
-        size_t token_end = cm;
-        int row_span = 1, col_span = 1;
-        while (token_end > st2 && std::isspace(static_cast<unsigned char>(order_str[token_end - 1]))) {
-          token_end--;
-        }
-        if (token_end > st2 && grid_token_has_span_suffix(order_str[token_end - 1])) {
-          grid_token_spans(order_str[token_end - 1], row_span, col_span);
-          token_end--;
-        }
-        int v = parse_positive_int_span(order_str, st2, token_end);
-        if (v >= 1 && v <= btn_limit) {
-          result.positions[gp2] = v;
-          result.row_span[v - 1] = row_span;
-          result.col_span[v - 1] = col_span;
-        }
-      }
-    }
-    gp2++;
-    st2 = cm + 1;
-  }
-}
-
-inline void normalize_subpage_order_spans(SubpageOrder &order, int num_slots,
-                                          int cols) {
-  int slot_limit = bounded_grid_slots(num_slots);
-  if (order.has_back_token) {
-    normalize_grid_span_for_position(order.back_pos, slot_limit, cols,
-                                     order.back_row_span,
-                                     order.back_col_span);
-  }
-  for (int position = 0; position < slot_limit; position++) {
-    int button_index = order.positions[position];
-    if (button_index < 1 || button_index > MAX_GRID_SLOTS) continue;
-    int rendered_position = order.has_back_token ? position : position + 1;
-    if (rendered_position >= slot_limit) {
-      order.positions[position] = 0;
-      continue;
-    }
-    int &row_span = order.row_span[button_index - 1];
-    int &col_span = order.col_span[button_index - 1];
-    normalize_grid_span_for_position(rendered_position, slot_limit, cols,
-                                     row_span, col_span);
-  }
-}
-
 #endif  // ESPCONTROL_SUBPAGE_PARSER_ONLY

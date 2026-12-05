@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
+
+#include "config_field_decode.h"
 
 #include "esphome/core/string_ref.h"
 
@@ -43,26 +46,13 @@ inline std::string normalize_display_text(const std::string &text) {
   return normalized;
 }
 
-inline bool append_html_code_point(std::string &output, uint32_t code_point) {
+template<typename Output>
+inline bool append_html_code_point(Output &output, uint32_t code_point) {
   if (code_point == 0 || code_point > 0x10FFFF ||
       (code_point >= 0xD800 && code_point <= 0xDFFF)) {
     return false;
   }
-  if (code_point <= 0x7F) {
-    output.push_back(static_cast<char>(code_point));
-  } else if (code_point <= 0x7FF) {
-    output.push_back(static_cast<char>(0xC0 | (code_point >> 6)));
-    output.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
-  } else if (code_point <= 0xFFFF) {
-    output.push_back(static_cast<char>(0xE0 | (code_point >> 12)));
-    output.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
-    output.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
-  } else {
-    output.push_back(static_cast<char>(0xF0 | (code_point >> 18)));
-    output.push_back(static_cast<char>(0x80 | ((code_point >> 12) & 0x3F)));
-    output.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
-    output.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
-  }
+  append_utf8_codepoint(output, code_point);
   return true;
 }
 
@@ -80,11 +70,10 @@ inline uint32_t remap_legacy_html_code_point(uint32_t code_point) {
 // Home Assistant integrations can expose HTML-escaped media metadata. Decode
 // the common named entities plus numeric character references before sending
 // titles and artist names to LVGL labels.
-inline std::string decode_html_entities(const std::string &text) {
-  if (text.find('&') == std::string::npos) return text;
-
-  std::string decoded;
-  decoded.reserve(text.size());
+// Every decoded reference is no longer than its input spelling. Callers using
+// fixed storage reserve at least text.size() bytes before invoking this helper.
+template<typename Output>
+inline void decode_html_entities_to(std::string_view text, Output &decoded) {
   size_t index = 0;
   while (index < text.size()) {
     if (text[index] != '&') {
@@ -199,5 +188,26 @@ inline std::string decode_html_entities(const std::string &text) {
 
     decoded.push_back(text[index++]);
   }
+}
+
+inline std::string decode_html_entities(const std::string &text) {
+  if (text.find('&') == std::string::npos) return text;
+  std::string decoded;
+  decoded.reserve(text.size());
+  decode_html_entities_to(text, decoded);
   return decoded;
+}
+
+// Preserve protocol/identity bytes; display-only transliteration is separate.
+// Apply the existing byte cap before decoding, just like string_ref_limited.
+inline std::string_view decode_html_entities_bounded(char *output, size_t capacity, std::string_view text) {
+  if (!output || capacity == 0) return {};
+  struct Buffer {
+    char *data;
+    size_t used{0};
+    void push_back(char value) { data[used++] = value; }
+  } buffer{output};
+  decode_html_entities_to(text.substr(0, capacity - 1), buffer);
+  output[buffer.used] = '\0';
+  return {output, buffer.used};
 }
