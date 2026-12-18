@@ -4,7 +4,7 @@
 // The same visual, binding, interaction, layout, and cleanup entry points serve
 // main-grid and subpage cards while preserving their established ownership.
 // Contract coverage markers: type == "", "action", "alarm_action",
-// "fan_switch", "internal", "light_switch", "push", "screen_lock", "webhook".
+// "fan_switch", "gpio_relay", "internal", "light_switch", "push", "screen_lock", "screensaver", "webhook".
 
 namespace espcontrol::cards {
 
@@ -19,6 +19,7 @@ inline bool basic_action_driver_matches(const Context &context,
     case Driver::INTERNAL:
     case Driver::PUSH:
     case Driver::SCREEN_LOCK:
+    case Driver::SCREENSAVER:
     case Driver::WEBHOOK:
       return !action_card_option_select(config);
     case Driver::FAN:
@@ -33,6 +34,11 @@ inline bool basic_action_driver_setup_visual(
   using Driver = card_runtime::CardDriverId;
   if (!basic_action_driver_matches(context, config)) return false;
   switch (context.runtime.driver) {
+    case Driver::SCREENSAVER:
+      lv_label_set_display_text(slot.icon_lbl, find_icon("Monitor"));
+      lv_label_set_display_text(slot.text_lbl, espcontrol_i18n("Screensaver"));
+      apply_push_button_transition(slot.btn);
+      break;
     case Driver::SCREEN_LOCK:
       setup_screen_lock_card(slot, config);
       break;
@@ -193,12 +199,25 @@ inline FanCardCtx *basic_action_driver_bind_fan_switch(
 }
 
 inline void basic_action_driver_bind_action_state(
-    BtnSlot &slot, const ParsedCfg &config, const Context &context) {
+    BtnSlot &slot, const ParsedCfg &config, const Context &context,
+    const CardPalette &palette) {
   const std::string state_entity = action_card_state_entity(config);
+  auto colors = action_card_color_rules(config, state_entity);
+  const bool conditional = !colors.rules.empty();
+  if (conditional) {
+    uint32_t background = palette.custom_background ? palette.off_val : UINT32_MAX;
+    if (colors.fallback) {
+      const bool theme = *colors.fallback == UINT32_MAX;
+      background = theme ? UINT32_MAX : current_grid_correct_color(*colors.fallback);
+      apply_sensor_background(slot.btn,
+        theme ? current_grid_correct_color(current_theme().surface_card) : background, !theme);
+    }
+    subscribe_sensor_color_rules(slot.btn, std::move(colors), background, false);
+  }
   if (state_entity.empty()) return;
   ActionCardStateCtx *state = basic_action_driver_track(
     context, slot.btn, create_action_card_state_context(slot, config));
-  subscribe_action_card_display_state(state, state_entity);
+  subscribe_action_card_display_state(state, state_entity, !conditional);
 }
 
 inline bool basic_action_driver_bind_main(
@@ -213,7 +232,7 @@ inline bool basic_action_driver_bind_main(
       basic_action_driver_bind_toggle(slot, config, context, toggle_state);
       break;
     case Driver::ACTION:
-      basic_action_driver_bind_action_state(slot, config, context);
+      basic_action_driver_bind_action_state(slot, config, context, palette);
       break;
     case Driver::ALARM_ACTION:
       basic_action_driver_bind_alarm_action(
@@ -283,25 +302,29 @@ inline bool basic_action_driver_bind_subpage(
   using Driver = card_runtime::CardDriverId;
   if (!basic_action_driver_matches(context, config)) return false;
   switch (context.runtime.driver) {
-    case Driver::SCREEN_LOCK:
+    case Driver::SCREENSAVER:
       lv_obj_add_event_cb(slot.btn, [](lv_event_t *) {
-        screen_lock_toggle();
+        if (force_screensaver_action()) force_screensaver_action()();
       }, LV_EVENT_CLICKED, nullptr);
       break;
+    case Driver::SCREEN_LOCK: {
+      auto *screensaver_on_lock = grid_delete_with_owner(slot.btn,
+          new bool(cfg_option_enabled(config.options, "screensaver_on_lock")));
+      lv_obj_add_event_cb(slot.btn, [](lv_event_t *event) {
+        screen_lock_activate(*static_cast<const bool *>(lv_event_get_user_data(event)));
+      }, LV_EVENT_CLICKED, screensaver_on_lock);
+      break;
+    }
     case Driver::PUSH: {
       std::string label = config.label.empty()
         ? espcontrol_i18n(std::string("Push")) : config.label;
-      std::string *stored_label = grid_delete_with_owner(
-        slot.btn, new std::string(label));
+      auto *trigger = grid_delete_with_owner(
+        slot.btn, new std::pair<std::string, std::string>(std::move(label), config.entity));
       lv_obj_add_event_cb(slot.btn, [](lv_event_t *event) {
-        std::string *value = static_cast<std::string *>(
+        const auto *card = static_cast<const std::pair<std::string, std::string> *>(
           lv_event_get_user_data(event));
-        esphome::api::HomeassistantActionRequest request;
-        if (!value || !ha_action_begin(
-              request, "esphome.push_button_pressed", true, 1)) return;
-        ha_action_add_data(request, "label", value->c_str());
-        ha_action_send(request);
-      }, LV_EVENT_CLICKED, stored_label);
+        if (card) ha_send_trigger_card(card->first, card->second);
+      }, LV_EVENT_CLICKED, trigger);
       break;
     }
     case Driver::WEBHOOK: {
@@ -313,7 +336,7 @@ inline bool basic_action_driver_bind_subpage(
       break;
     }
     case Driver::ACTION: {
-      basic_action_driver_bind_action_state(slot, config, context);
+      basic_action_driver_bind_action_state(slot, config, context, environment.palette);
       if (!config.entity.empty() &&
           (config.type == "local" || !config.sensor.empty())) {
         ParsedCfg *click = grid_delete_with_owner(slot.btn, new ParsedCfg(config));
@@ -445,8 +468,11 @@ inline bool basic_action_driver_handle_main_click(
   using Driver = card_runtime::CardDriverId;
   if (!basic_action_driver_matches(context, config)) return false;
   switch (context.runtime.driver) {
+    case Driver::SCREENSAVER:
+      if (force_screensaver_action()) force_screensaver_action()();
+      break;
     case Driver::SCREEN_LOCK:
-      screen_lock_toggle();
+      screen_lock_activate(cfg_option_enabled(config.options, "screensaver_on_lock"));
       break;
     case Driver::PUSH: {
       std::string label = config.label;
@@ -455,14 +481,7 @@ inline bool basic_action_driver_handle_main_click(
         snprintf(buffer, sizeof(buffer), "Push %d", slot_number);
         label = buffer;
       }
-      esphome::api::HomeassistantActionRequest request;
-      if (!ha_action_begin(
-            request, "esphome.push_button_pressed", true, 2)) break;
-      ha_action_add_data(request, "label", label.c_str());
-      char slot_buffer[8];
-      snprintf(slot_buffer, sizeof(slot_buffer), "%d", slot_number);
-      ha_action_add_data(request, "slot", slot_buffer);
-      ha_action_send(request);
+      ha_send_trigger_card(label, config.entity, slot_number);
       break;
     }
     case Driver::ALARM_ACTION: {

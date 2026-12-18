@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "lvgl_object_flags.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -14,6 +16,7 @@
 #include "esphome/components/lvgl/lvgl_esphome.h"
 #include "display_text.h"
 #include "display_mode_controller.h"
+#include "p4_dashboard_wake.h"
 #include "temperature_unit.h"
 
 inline void format_clock_time_without_suffix(char *buf, size_t size,
@@ -281,10 +284,16 @@ inline ClockBarVisibility clock_bar_resolve_visibility(
   // Keep the same top padding in hidden modes so waking does not briefly
   // resize the cards.
   result.reserve_space = enabled && !schedule_inactive;
-  result.visible = result.reserve_space &&
-      (display_mode == espcontrol::DisplayMode::ACTIVE ||
-       display_mode == espcontrol::DisplayMode::DIMMED) &&
-      clock_bar_active_on_button_grid_page(main_page_obj);
+  bool dashboard_visible = display_mode == espcontrol::DisplayMode::ACTIVE ||
+                           display_mode == espcontrol::DisplayMode::DIMMED;
+#ifdef USE_ESP32_VARIANT_ESP32P4
+  if (display_mode == espcontrol::DisplayMode::DISPLAY_OFF && lv_scr_act() == main_page_obj &&
+      espcontrol::p4_dashboard_wake().rotation >= 0) {
+    // Keep the clock bar in the retained dashboard while the backlight is dark.
+    dashboard_visible = true;
+  }
+#endif
+  result.visible = result.reserve_space && dashboard_visible && clock_bar_active_on_button_grid_page(main_page_obj);
   return result;
 }
 
@@ -313,6 +322,15 @@ inline bool clock_bar_should_show(
 }
 
 // ── Temperature labels ─────────────────────────────────────────────────────
+
+inline int &clock_bar_temperature_precision() {
+  static int precision = 0;
+  return precision;
+}
+
+inline void set_clock_bar_temperature_precision(int precision) {
+  clock_bar_temperature_precision() = std::max(0, std::min(2, precision));
+}
 
 inline void format_clock_bar_temperature_single(char *buf, size_t size,
                                                 const char *value_text) {
@@ -377,19 +395,19 @@ inline void clock_bar_apply_left_title(const std::string &previous_title) {
 
   if (previous_title.empty() && !label.empty() && left_label) {
     state.saved_text = lv_label_get_text(left_label);
-    state.saved_hidden = lv_obj_has_flag(left_label, LV_OBJ_FLAG_HIDDEN);
+    state.saved_hidden = espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(left_label);
     state.saved = true;
   }
   if (!left_label) return;
   if (!label.empty()) {
     lv_label_set_display_text(left_label, label.c_str());
-    if (state.bar_visible) lv_obj_clear_flag(left_label, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(left_label, LV_OBJ_FLAG_HIDDEN);
+    if (state.bar_visible) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(left_label, false);
+    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(left_label, true);
   } else if (state.saved) {
     const bool hidden_now = state.saved_hidden || !state.bar_visible;
     lv_label_set_display_text(left_label, state.saved_text.c_str());
-    if (hidden_now) lv_obj_add_flag(left_label, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_clear_flag(left_label, LV_OBJ_FLAG_HIDDEN);
+    if (hidden_now) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(left_label, true);
+    else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(left_label, false);
     state.saved_text.clear();
     state.saved = false;
   }
@@ -430,8 +448,13 @@ inline void set_clock_bar_temperature_labels(lv_obj_t **labels, size_t count) {
 
 inline void clock_bar_set_widget_hidden(lv_obj_t *obj, bool hidden) {
   if (!obj) return;
-  if (hidden) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  if (hidden) espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(obj, true);
+  else espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(obj, false);
+}
+
+inline auto &clock_bar_extra_hide() {
+  static void (*callback)() = nullptr;
+  return callback;
 }
 
 inline void hide_clock_bar_top_layer_widgets(lv_obj_t **temperature_labels,
@@ -439,6 +462,7 @@ inline void hide_clock_bar_top_layer_widgets(lv_obj_t **temperature_labels,
                                              lv_obj_t *display_time,
                                              lv_obj_t *network_status_button) {
   clock_bar_left_text_state().bar_visible = false;
+  if (clock_bar_extra_hide()) clock_bar_extra_hide()();
   set_clock_bar_temperature_labels(temperature_labels, temperature_label_count);
   for (size_t i = 0; temperature_labels && i < temperature_label_count; i++) {
     clock_bar_set_widget_hidden(temperature_labels[i], true);
@@ -501,7 +525,7 @@ inline void format_clock_bar_temperature_list(char *buf, size_t size,
   for (size_t i = 0; i < values.size(); i++) {
     char value_buf[16];
     if (std::isnan(values[i])) snprintf(value_buf, sizeof(value_buf), "-");
-    else format_fixed_decimal(value_buf, sizeof(value_buf), values[i], 0);
+    else format_fixed_decimal(value_buf, sizeof(value_buf), values[i], clock_bar_temperature_precision());
     int written = snprintf(buf + used, size - used, "%s%s%s",
                            i == 0 ? "" : " / ", value_buf, suffix);
     if (written < 0) break;
@@ -529,10 +553,16 @@ inline std::string clock_bar_current_temperature_text(bool indoor_enabled,
   return buf;
 }
 
+inline bool &clock_bar_editable_layout_active() {
+  static bool active = false;
+  return active;
+}
+
 inline void refresh_clock_bar_temperature_label_values(
     lv_obj_t *main_page_obj, bool clock_bar_visible,
     bool indoor_enabled, bool outdoor_enabled,
     float indoor, float outdoor) {
+  if (clock_bar_editable_layout_active()) return;
   const bool show_on_screen =
       clock_bar_visible && clock_bar_active_on_button_grid_page(main_page_obj);
   clock_bar_left_text_state().bar_visible = show_on_screen;
@@ -574,7 +604,7 @@ inline void refresh_clock_bar_temperature_label_values(
       if (!label) return;
       char value_buf[16];
       if (std::isnan(value)) snprintf(value_buf, sizeof(value_buf), "-");
-      else format_fixed_decimal(value_buf, sizeof(value_buf), value, 0);
+      else format_fixed_decimal(value_buf, sizeof(value_buf), value, clock_bar_temperature_precision());
       char buf[24];
       format_clock_bar_temperature_single(buf, sizeof(buf), value_buf);
       lv_label_set_display_text(label, buf);
@@ -603,7 +633,7 @@ inline void refresh_clock_bar_temperature_label_values(
     }
     char value_buf[16];
     if (std::isnan(values[i])) snprintf(value_buf, sizeof(value_buf), "-");
-    else format_fixed_decimal(value_buf, sizeof(value_buf), values[i], 0);
+    else format_fixed_decimal(value_buf, sizeof(value_buf), values[i], clock_bar_temperature_precision());
     char buf[24];
     format_clock_bar_temperature_single(buf, sizeof(buf), value_buf);
     lv_label_set_display_text(label, buf);
@@ -694,7 +724,7 @@ inline void clock_bar_prepare_text_label(lv_obj_t *obj, int width,
 // Hidden clock-bar controls stay hidden; only the existing button's stacking
 // order changes, so its normal touch handling remains in effect.
 inline void clock_bar_raise_settings_button(lv_obj_t *button) {
-  if (!button || lv_obj_has_flag(button, LV_OBJ_FLAG_HIDDEN)) return;
+  if (!button || espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(button)) return;
   lv_obj_move_foreground(button);
 }
 
@@ -731,19 +761,18 @@ inline void apply_clock_bar_fixed_layout(lv_obj_t *temperature_label,
                                          int left_x, int label_y,
                                          int right_x, int network_y,
                                          int item_gap) {
-  int temperature_width = item_gap - 8;
-  if (temperature_width < 56) temperature_width = 56;
-  if (temperature_width > 88) temperature_width = 88;
-
   int time_width = item_gap;
   if (time_width < 62) time_width = 62;
   if (time_width > 96) time_width = 96;
 
   auto &left_state = clock_bar_left_text_state();
-  left_state.temperature_width = temperature_width;
-  const int title_width =
+  // Use the available space up to the centred clock for fractional and
+  // negative readings, rather than clipping to the old whole-number slot.
+  const int available_width =
       (clock_bar_current_screen_width(480) - time_width) / 2 - left_x - 8;
-  left_state.title_width = title_width > 0 ? title_width : temperature_width;
+  const int temperature_width = std::max(1, available_width);
+  left_state.temperature_width = temperature_width;
+  left_state.title_width = temperature_width;
   clock_bar_prepare_text_label(
       temperature_label, temperature_width, LV_TEXT_ALIGN_LEFT);
   clock_bar_update_left_text_width(temperature_label);

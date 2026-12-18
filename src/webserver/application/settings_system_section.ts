@@ -1,12 +1,16 @@
+import { copyText } from "./clipboard_text";
+import type { PanelConfigDocument } from "../model/panel_config";
+import { aiLayoutAccessEnabled } from "../model/ai_layout_access";
+import type { NativePanelConfigController } from "../controllers/native_panel_config_controller";
 import { buildResetSettings } from "./settings_reset_section";
+import { buildDiagnosticsCard } from "./settings_diagnostics";
 import { state } from "../state/app_instance";
 import { normalizeHomeAssistantArtworkEndpointMode, normalizeHomeAssistantArtworkPort, normalizeHomeAssistantArtworkProtocol } from "../model/settings";
 import type { UiRuntimeState } from "./state";
 import {
-    firmwareInfoFromPublicManifest,
-    firmwareInfosFromPublicVersions,
-    publicFirmwareManifestUrl,
-    publicFirmwareVersionsUrl,
+    firmwareReleaseChannelPaths,
+    parseFirmwareReleaseChannel,
+    firmwareChannelLabel,
 } from "./firmware_metadata";
 import type { FirmwareVersionFeature } from "./firmware_version_state";
 import type { FirmwareUpdateFeature } from "./firmware_update_state";
@@ -20,13 +24,18 @@ import type { PublicFirmwareInstallFeature } from "./public_firmware_install";
 import type { ControlsFieldsFeature } from "./controls_fields";
 import { formatHomeAssistantArtworkEndpointStatus, type SettingsPageHelpersFeature } from "./settings_page_helpers";
 
+const MCP_SETUP_GUIDE = "https://jtenniswood.github.io/espcontrol/guides/ai-layout-setup";
+
 export interface SettingsSystemSectionActions {
+    buildWifiCard?(): HTMLElement;
     buildIdentityCard?(): HTMLElement;
+    nativePanelConfig: Pick<NativePanelConfigController, "readSnapshot" | "writeAiLayoutAccess">;
     exportBackup(): void;
     importBackup(): void;
 }
 
 export interface SettingsSystemSectionFeature {
+    syncAiLayoutAccessBadge(document: PanelConfigDocument | null): void;
     buildSystemSettingsCards(...args: any[]): any;
 }
 
@@ -37,10 +46,10 @@ export function createSettingsSystemSectionFeature(
     firmwareUpdate: FirmwareUpdateFeature,
     c6Firmware: C6FirmwareFeature,
     shell: Pick<ControlsShellFeature, "createActionButton">,
-    requestApi: Pick<ApplicationApiFeature, "getJsonQuietly" | "postFirmwareAutoUpdate" | "postFirmwareUpdateFrequency" | "postC6FirmwareAutoUpdate">,
+    requestApi: Pick<ApplicationApiFeature, "getJsonFirst" | "post" | "postSwitch" | "postFirmwareAutoUpdate" | "postFirmwareUpdateFrequency" | "postC6FirmwareAutoUpdate">,
     stateLoader: Pick<StateLoaderFeature, "refreshFirmwareVersion">,
     firmwarePostApi: FirmwareUpdatePostApiFeature,
-    artworkPostApi: Pick<ArtworkPostApiFeature, "postHomeAssistantArtworkPort" | "postHomeAssistantArtworkProtocol" | "postHomeAssistantArtworkHost" | "postHomeAssistantArtworkEndpointMode">,
+    artworkPostApi: Pick<ArtworkPostApiFeature, "postHomeAssistantArtworkPort" | "postHomeAssistantArtworkProtocol" | "postHomeAssistantArtworkHost" | "postHomeAssistantArtworkEndpointMode" | "readHomeAssistantArtworkEndpointState">,
     publicFirmwareInstall: Pick<PublicFirmwareInstallFeature, "installPublicFirmwareViaWebOta">,
     fields: Pick<ControlsFieldsFeature, "fieldLabel" | "makeCollapsibleCard" | "toggleRow">,
     helpers: Pick<SettingsPageHelpersFeature, "disclosureBadge" | "inlineDisclosure" | "statusBadge" | "infoPanel">,
@@ -58,8 +67,6 @@ export function createSettingsSystemSectionFeature(
         clearWebOtaFallback: clearFirmwareWebOtaFallback,
         startInstallRefresh: startFirmwareInstallRefresh,
         scheduleWebOtaFallback: scheduleFirmwareWebOtaFallback,
-        setPublicInfo: setPublicFirmwareInfo,
-        setPublicVersions: setPublicFirmwareVersions,
         syncUi: syncFirmwareUpdateUi,
         syncPreviousUi: syncPreviousFirmwareUi,
         selectedPreviousInfo: selectedPreviousFirmwareInfo,
@@ -74,6 +81,147 @@ export function createSettingsSystemSectionFeature(
     } = firmwarePostApi;
     const { postHomeAssistantArtworkPort, postHomeAssistantArtworkProtocol, postHomeAssistantArtworkHost, postHomeAssistantArtworkEndpointMode } = artworkPostApi;
     const { installPublicFirmwareViaWebOta } = publicFirmwareInstall;
+    let aiLayoutAccess = false;
+    let aiLayoutAccessBadge: HTMLElement | undefined;
+    function syncAiLayoutAccessBadge(document: PanelConfigDocument | null): void {
+        aiLayoutAccess = !!document && aiLayoutAccessEnabled(document);
+        aiLayoutAccessBadge?.classList.toggle("sp-hidden", !aiLayoutAccess);
+    }
+
+    function buildAiLayoutAccessCard(): HTMLElement {
+        const badge: HTMLElement = statusBadge("MCP server on");
+        badge.className = "sp-card-badge";
+        badge.classList.toggle("sp-hidden", !aiLayoutAccess);
+        aiLayoutAccessBadge = badge;
+        const body = document.createElement("div");
+        const { row, input } = toggleRow("Allow AI layout access", "sp-set-ai-layout-access", false);
+        const description = infoPanel(
+            "sp-ai-layout-access-description",
+            "Turn on access to arrange your display with your AI assistant.",
+        );
+        const instruction: HTMLElement = description.lastElementChild;
+        input.setAttribute("aria-describedby", description.id);
+        input.disabled = true;
+        const status = document.createElement("p");
+        status.className = "sp-mcp-status";
+        status.setAttribute("role", "status");
+
+        const guide = document.createElement("a");
+        guide.id = "sp-mcp-guide";
+        guide.href = MCP_SETUP_GUIDE;
+        guide.target = "_blank";
+        guide.rel = "noopener noreferrer";
+        guide.textContent = "Setup guide";
+
+        const connection = document.createElement("div");
+        connection.className = "sp-mcp-setup";
+
+        const address = new URL("/api/v1/espcontrol/mcp", window.location.href).href;
+        const url = document.createElement("input");
+        url.id = "sp-mcp-url";
+        url.className = "sp-input";
+        url.readOnly = true;
+        url.value = address;
+        const urlLabel = fieldLabel("Server URL", url.id);
+        const urlRow = document.createElement("div");
+        urlRow.className = "sp-mcp-field";
+        const copyUrl = createActionButton("sp-action-btn sp-cancel-btn", "Copy URL");
+        urlRow.append(url, copyUrl);
+        const manualFields = document.createElement("div");
+        manualFields.append(urlLabel, urlRow);
+        const manual = inlineDisclosure("Manual setup", manualFields, false);
+        manual.hidden = true;
+
+        const prompt = document.createElement("textarea");
+        prompt.id = "sp-mcp-prompt";
+        prompt.className = "sp-input sp-textarea";
+        prompt.readOnly = true;
+        prompt.spellcheck = false;
+        prompt.rows = 3;
+        prompt.setAttribute("aria-label", "Setup prompt");
+        prompt.value = `Help me connect my EspControl display using MCP at ${address}.`;
+        const copyPrompt = createActionButton("sp-action-btn sp-save-btn", "Copy prompt");
+        const promptField = document.createElement("div");
+        promptField.className = "sp-mcp-prompt";
+        promptField.append(prompt, copyPrompt);
+        const promptPanel = inlineDisclosure("Setup prompt", promptField, false);
+        promptPanel.hidden = true;
+
+        async function copyField(field: HTMLInputElement | HTMLTextAreaElement, label: string) {
+            const value = field.value;
+            if (!value) return;
+            if (await copyText(document, value)) {
+                status.textContent = `${label} copied.`;
+            } else if (input.checked && field.value === value) {
+                field.focus();
+                field.select();
+                status.textContent = `Use your browser’s Copy command to copy the selected ${label.toLowerCase()}.`;
+            }
+        }
+        copyUrl.addEventListener("click", () => void copyField(url, "Server URL"));
+        copyPrompt.addEventListener("click", () => void copyField(prompt, "Setup prompt"));
+
+        connection.append(promptPanel, manual, guide, status);
+        body.append(row, description, connection);
+
+        function showConnection(enabled: boolean) {
+            promptPanel.hidden = !enabled;
+            manual.hidden = !enabled;
+            instruction.textContent = enabled
+                ? "Open Setup prompt, then copy and paste it into your AI assistant."
+                : "Turn on access to arrange your display with your AI assistant.";
+        }
+
+        let refreshing = false;
+        let saving = false;
+        async function refresh(): Promise<void> {
+            if (refreshing || saving) return;
+            refreshing = true;
+            input.disabled = true;
+            try {
+                const snapshot = await actions.nativePanelConfig.readSnapshot();
+                syncAiLayoutAccessBadge(snapshot?.document ?? null);
+                if (!snapshot) {
+                    showConnection(false);
+                    status.textContent = "This firmware does not support AI layout access.";
+                    return;
+                }
+                input.checked = aiLayoutAccessEnabled(snapshot.document);
+                showConnection(input.checked);
+                input.disabled = false;
+            } catch {
+                status.textContent = "Could not read this setting. Close and reopen it to try again.";
+            } finally {
+                refreshing = false;
+            }
+        }
+
+        input.addEventListener("change", async () => {
+            if (input.disabled) return;
+            saving = true;
+            input.disabled = true;
+            try {
+                const saved = await actions.nativePanelConfig.writeAiLayoutAccess(input.checked);
+                status.textContent = saved === "saved" || saved === "mirror-failed"
+                    ? "" : "Could not save AI layout access.";
+            } catch {
+                status.textContent = "Could not save AI layout access.";
+            } finally {
+                saving = false;
+            }
+            await refresh();
+        });
+        const card: HTMLElement = makeCollapsibleCard("MCP Server", body, true, badge);
+        // Collapsible cards update their class before this click listener runs.
+        card.querySelector(".card-header")?.addEventListener("click", () => {
+            if (!card.classList.contains("collapsed")) {
+                status.textContent = "";
+                void refresh();
+            }
+        });
+        return card;
+    }
+
     // ── Settings System Section ────────────────────────────────────────
     function buildSystemSettingsCards(this: any) {
         var backupBody: any = document.createElement("div");
@@ -117,13 +265,30 @@ export function createSettingsSystemSectionFeature(
         fwActions.className = "sp-fw-actions sp-fw-actions-full";
         els.fwActions = fwActions;
         var fwCheckBtn: any = createActionButton("sp-fw-btn", "Check for Update");
-        fwCheckBtn.addEventListener("click", function (this: any) {
-            if (!firmwareUpdateControlsVisible())
+        fwCheckBtn.id = "sp-fw-check-btn";
+        fwCheckBtn.addEventListener("click", async function (this: any) {
+            if (!firmwareUpdateControlsVisible() || state.firmwareChecking || state.firmwareUpdateState === "INSTALLING")
                 return;
             state.firmwareInstallError = "";
             state.firmwareInstallStatus = "";
             var installAction: any = latestFirmwareInstallAction();
             if (installAction !== "check") {
+                const channel = state.firmwareReleaseChannel;
+                if (channel) {
+                    const offered = state.firmwareLatestVersion;
+                    state.firmwareChecking = true;
+                    renderFirmwareUpdateStatus();
+                    const result = await requestApi.getJsonFirst(firmwareReleaseChannelPaths);
+                    state.firmwareChecking = false;
+                    const actual = parseFirmwareReleaseChannel(result?.value ?? result?.state);
+                    if (actual !== channel || state.firmwareReleaseChannel !== channel || state.firmwareLatestVersion !== offered) {
+                        if (actual && state.firmwareReleaseChannel === channel) firmwareUpdate.setReleaseChannel(actual);
+                        state.firmwareInstallError = "The release channel or available version could not be confirmed. Check the available update and try again.";
+                        renderFirmwareUpdateStatus();
+                        void stateLoader.refreshFirmwareVersion();
+                        return;
+                    }
+                }
                 var latestInfo: any = latestFirmwareInfo();
                 state.firmwareInstallTargetVersion = latestInfo && latestInfo.latest_version ?
                     latestInfo.latest_version :
@@ -132,7 +297,6 @@ export function createSettingsSystemSectionFeature(
                 state.firmwareChecking = false;
                 if (installAction === "install") {
                     state.firmwareUpdateState = "INSTALLING";
-                    state.firmwareInstallStatus = "Installing update\u2026";
                     renderFirmwareUpdateStatus();
                     clearFirmwareWebOtaFallback();
                     postFirmwareUpdateInstall();
@@ -151,19 +315,13 @@ export function createSettingsSystemSectionFeature(
             state.firmwareChecking = true;
             renderFirmwareUpdateStatus();
             postFirmwareUpdateCheck();
-            requestApi.getJsonQuietly(publicFirmwareManifestUrl(), function (this: any, d?: any) {
-                setPublicFirmwareInfo(firmwareInfoFromPublicManifest(d));
-            }, { credentials: "omit" });
-            requestApi.getJsonQuietly(publicFirmwareVersionsUrl(), function (this: any, d?: any) {
-                setPublicFirmwareVersions(firmwareInfosFromPublicVersions(d));
-            }, { credentials: "omit" });
-            setTimeout(function (this: any) {
+            void stateLoader.refreshFirmwareVersion().finally(() => {
                 state.firmwareChecking = false;
-                stateLoader.refreshFirmwareVersion();
                 renderFirmwareUpdateStatus();
-            }, 10000);
+            });
         });
         fwActions.appendChild(fwCheckBtn);
+
         els.fwCheckBtn = fwCheckBtn;
         fwOverview.appendChild(fwActions);
         var fwStatus: any = document.createElement("div");
@@ -222,6 +380,62 @@ export function createSettingsSystemSectionFeature(
         els.autoUpdateBadge = autoUpdateBadge;
         els.autoUpdatePanel = autoUpdatePanel;
         firmwareSubpanels.appendChild(autoUpdatePanel);
+        const channelField = document.createElement("div");
+        channelField.className = "sp-field";
+        const channelSelect = document.createElement("select");
+        channelSelect.className = "sp-select";
+        channelSelect.id = "sp-set-firmware-channel";
+        for (const channel of ["Stable", "Latest", "Nightly"] as const) {
+            const option = document.createElement("option");
+            option.value = channel;
+            option.textContent = firmwareChannelLabel(channel);
+            channelSelect.appendChild(option);
+        }
+        const channelStatus = document.createElement("div");
+        channelStatus.role = "status";
+        let savingChannel = false;
+        channelSelect.addEventListener("change", async () => {
+            const channel = parseFirmwareReleaseChannel(channelSelect.value);
+            if (!channel || !state.firmwareReleaseChannel || savingChannel) return;
+            savingChannel = true;
+            channelSelect.disabled = true;
+            channelStatus.textContent = "Saving…";
+            state.firmwareChecking = true;
+            renderFirmwareUpdateStatus();
+            try {
+                const query = "/set?option=" + encodeURIComponent(channel);
+                const response = await requestApi.post(firmwareReleaseChannelPaths.map(path => path + query), undefined, "Could not save the release channel.");
+                if (!response?.ok) {
+                    channelStatus.textContent = "Could not save the release channel.";
+                    return;
+                }
+                // ESPHome acknowledges the POST before its main loop applies the option.
+                for (let attempt = 0; attempt < 8; attempt++) {
+                    if (attempt) await new Promise(resolve => setTimeout(resolve, 250));
+                    const result = await requestApi.getJsonFirst(firmwareReleaseChannelPaths);
+                    if (parseFirmwareReleaseChannel(result?.value ?? result?.state) === channel) {
+                        firmwareUpdate.setReleaseChannel(channel);
+                        channelStatus.textContent = "";
+                        void stateLoader.refreshFirmwareVersion();
+                        return;
+                    }
+                }
+                channelStatus.textContent = "Could not confirm the saved channel. Reopen this panel to check.";
+                void stateLoader.refreshFirmwareVersion();
+            } finally {
+                savingChannel = false;
+                channelSelect.disabled = false;
+                state.firmwareChecking = false;
+                renderFirmwareUpdateStatus();
+            }
+        });
+        channelField.append(fieldLabel("Release channel", channelSelect.id), channelSelect, channelStatus);
+        const channelPanel = inlineDisclosure("Release channel", channelField, false);
+        channelPanel.id = "sp-fw-channel-panel";
+        channelPanel.hidden = !state.firmwareReleaseChannel;
+        firmwareSubpanels.appendChild(channelPanel);
+        els.fwChannelWrap = channelPanel;
+        els.fwChannelSelect = channelSelect;
         var wifiFirmwareBody: any = document.createElement("div");
         var c6CurrentRow: any = document.createElement("div");
         c6CurrentRow.className = "sp-fw-row sp-fw-info-row";
@@ -340,6 +554,8 @@ export function createSettingsSystemSectionFeature(
         syncC6FirmwareUi();
         stateLoader.refreshFirmwareVersion();
         var homeAssistantSettingsBody: any = document.createElement("div");
+        const homeAssistantBadge: HTMLElement = statusBadge("Home Assistant connected", "Connected");
+        homeAssistantBadge.className = "sp-card-badge sp-hidden";
         var haModeField: any = document.createElement("div");
         haModeField.className = "sp-field";
         haModeField.appendChild(fieldLabel("Connection", "sp-set-ha-artwork-endpoint-mode"));
@@ -356,12 +572,32 @@ export function createSettingsSystemSectionFeature(
             state.homeAssistantArtworkEndpointMode,
             state.homeAssistantArtworkProtocol,
             state.coverArtHomeAssistantPort);
-        haModeSelect.addEventListener("change", function (this: any) {
-            state.homeAssistantArtworkEndpointMode = normalizeHomeAssistantArtworkEndpointMode(
-                this.value, state.homeAssistantArtworkProtocol, state.coverArtHomeAssistantPort);
-            this.value = state.homeAssistantArtworkEndpointMode;
-            postHomeAssistantArtworkEndpointMode(state.homeAssistantArtworkEndpointMode);
+        let endpointModeChange = 0;
+        haModeSelect.addEventListener("change", async () => {
+            const change = ++endpointModeChange;
+            const previousMode = state.homeAssistantArtworkEndpointMode;
+            const previousHealth = state.homeAssistantArtworkEndpointHealth;
+            const previousStatus = state.homeAssistantArtworkEndpointStatus;
+            const mode = normalizeHomeAssistantArtworkEndpointMode(
+                haModeSelect.value, state.homeAssistantArtworkProtocol, state.coverArtHomeAssistantPort);
+            state.homeAssistantArtworkEndpointMode = haModeSelect.value = mode;
+            if (mode === "Automatic") {
+                state.homeAssistantArtworkEndpointHealth = "Checking connection";
+                state.homeAssistantArtworkEndpointStatus = "Discovering";
+            }
             syncHomeAssistantEndpointFields();
+            syncHomeAssistantArtworkEndpoint();
+            const response = await postHomeAssistantArtworkEndpointMode(mode);
+            if (change !== endpointModeChange || !haModeSelect.isConnected) return;
+            if (!response?.ok) {
+                state.homeAssistantArtworkEndpointMode = haModeSelect.value = previousMode;
+                state.homeAssistantArtworkEndpointHealth = previousHealth;
+                state.homeAssistantArtworkEndpointStatus = previousStatus;
+                syncHomeAssistantEndpointFields();
+                syncHomeAssistantArtworkEndpoint();
+                return;
+            }
+            await waitForArtworkEndpointStatus(mode, change);
         });
         haModeField.appendChild(haModeSelect);
         homeAssistantSettingsBody.appendChild(haModeField);
@@ -370,19 +606,68 @@ export function createSettingsSystemSectionFeature(
         var haStatusText: any = haStatus.lastElementChild;
         haStatusText.textContent = "Home Assistant artwork endpoint:";
         haStatusText.appendChild(document.createTextNode(" "));
-        var haStatusOutput: any = document.createElement("code");
-        haStatusOutput.textContent = formatHomeAssistantArtworkEndpointStatus(state.homeAssistantArtworkEndpointStatus);
+        const haStatusOutput = document.createElement("code");
         haStatusText.appendChild(haStatusOutput);
         haStatusText.appendChild(document.createTextNode("."));
-        homeAssistantSettingsBody.appendChild(haStatus);
-        els.homeAssistantArtworkEndpointStatus = haStatus;
-        els.homeAssistantArtworkEndpointStatusOutput = haStatusOutput;
-        var haHealth: any = document.createElement("p");
+        const haHealth = document.createElement("p");
         haHealth.id = "sp-ha-artwork-endpoint-health";
-        haHealth.textContent = state.homeAssistantArtworkEndpointHealth;
-        haHealth.hidden = !state.homeAssistantArtworkEndpointHealth;
-        homeAssistantSettingsBody.appendChild(haHealth);
-        els.homeAssistantArtworkEndpointHealth = haHealth;
+        haHealth.setAttribute("role", "status");
+        const haCheck = document.createElement("span");
+        haCheck.className = "mdi mdi-check";
+        haCheck.setAttribute("aria-hidden", "true");
+        const haHealthText = document.createTextNode("");
+        haHealth.append(haCheck, haHealthText);
+        homeAssistantSettingsBody.append(haStatus, haHealth);
+        async function waitForArtworkEndpointStatus(mode: string, change: number) {
+            const isCurrent = () => change === endpointModeChange && haModeSelect.isConnected &&
+                state.homeAssistantArtworkEndpointMode === mode;
+            // The default editor has no event stream. Keep the bounded refresh
+            // active long enough for the firmware's first probe retry.
+            for (let attempt = 0; attempt < 24; attempt++) {
+                await new Promise(resolve => setTimeout(resolve, 750));
+                if (!isCurrent()) return;
+                const health = await artworkPostApi.readHomeAssistantArtworkEndpointState("health");
+                if (!isCurrent()) return;
+                if (!health || (mode === "Manual") !== (health === "Manual connection") ||
+                    health === "Checking connection") continue;
+                // The resolver also reports this while waiting to retry a
+                // failed probe. Keep checking without rereading the same status.
+                const canRetry = health === "Connection failed";
+                if (canRetry && state.homeAssistantArtworkEndpointHealth === health) continue;
+                const status = await artworkPostApi.readHomeAssistantArtworkEndpointState("status");
+                if (!isCurrent()) return;
+                state.homeAssistantArtworkEndpointHealth = health;
+                if (status) state.homeAssistantArtworkEndpointStatus = status;
+                syncHomeAssistantArtworkEndpoint();
+                if (!canRetry) return;
+            }
+            const health = state.homeAssistantArtworkEndpointHealth;
+            if (mode === "Automatic" && isCurrent() &&
+                (!health || health === "Checking connection" || health === "Manual connection")) {
+                state.homeAssistantArtworkEndpointHealth = "Check timed out. Refresh the page for the latest status.";
+                syncHomeAssistantArtworkEndpoint();
+            } else if (mode === "Automatic" && isCurrent() && health === "Connection failed") {
+                state.homeAssistantArtworkEndpointHealth = "Connection failed. Refresh the page for the latest status.";
+                syncHomeAssistantArtworkEndpoint();
+            }
+        }
+        function syncHomeAssistantArtworkEndpoint() {
+            const automatic = state.homeAssistantArtworkEndpointMode === "Automatic";
+            const endpoint = formatHomeAssistantArtworkEndpointStatus(state.homeAssistantArtworkEndpointStatus);
+            const health = automatic && state.homeAssistantArtworkEndpointHealth === "Manual connection"
+                ? "Checking connection" : state.homeAssistantArtworkEndpointHealth;
+            const imagesReceived = automatic && health === "Images received";
+            const connected = imagesReceived || (automatic && health === "Connection checked");
+            homeAssistantBadge.classList.toggle("sp-hidden", !connected);
+            haStatus.hidden = imagesReceived;
+            haStatusOutput.textContent = automatic && endpoint.startsWith("Manual — ") ? "Discovering" : endpoint;
+            haHealth.hidden = !health;
+            haHealth.className = imagesReceived ? "sp-info-panel sp-success" : "";
+            haCheck.hidden = !imagesReceived;
+            if (haHealthText.data !== health) haHealthText.data = health;
+        }
+        els.syncHomeAssistantArtworkEndpoint = syncHomeAssistantArtworkEndpoint;
+        syncHomeAssistantArtworkEndpoint();
         var haProtocolField: any = document.createElement("div");
         haProtocolField.className = "sp-field";
         haProtocolField.appendChild(fieldLabel("Home Assistant Protocol", "sp-set-ha-artwork-protocol"));
@@ -456,10 +741,13 @@ export function createSettingsSystemSectionFeature(
             haHostInput.disabled = !manualEndpoint;
         }
         syncHomeAssistantEndpointFields();
-        var homeAssistantSettingsCard: any = makeCollapsibleCard("Home Assistant Settings", homeAssistantSettingsBody, true);
+        var homeAssistantSettingsCard: any = makeCollapsibleCard("Home Assistant", homeAssistantSettingsBody, true, homeAssistantBadge);
         return {
+            wifiCard: actions.buildWifiCard?.(),
             identityCard: actions.buildIdentityCard?.(),
             backupCard: backupCard,
+            diagnosticsCard: buildDiagnosticsCard(makeCollapsibleCard, createActionButton, toggleRow, requestApi.postSwitch),
+            aiLayoutAccessCard: buildAiLayoutAccessCard(),
             resetCard: buildResetSettings(actions.exportBackup, makeCollapsibleCard, infoPanel),
             firmwareCard: firmwareCard,
             homeAssistantSettingsCard: homeAssistantSettingsCard,
@@ -467,5 +755,6 @@ export function createSettingsSystemSectionFeature(
     }
     return {
         buildSystemSettingsCards,
+        syncAiLayoutAccessBadge,
     };
 }

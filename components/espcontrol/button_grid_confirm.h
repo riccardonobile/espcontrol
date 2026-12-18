@@ -69,8 +69,7 @@ inline void switch_confirmation_confirm() {
     else send_turn_off_action(ui.cfg.entity);
   }
   if (ui.btn_obj && !action_script_confirmation_enabled(ui.cfg) && !is_garage_command) {
-    if (ui.turn_on) lv_obj_add_state(ui.btn_obj, LV_STATE_CHECKED);
-    else lv_obj_clear_state(ui.btn_obj, LV_STATE_CHECKED);
+    set_card_checked_state(ui.btn_obj, ui.turn_on);
   }
   switch_confirmation_hide_modal();
 }
@@ -156,9 +155,9 @@ inline void switch_confirmation_open_modal(const ParsedCfg &p, lv_obj_t *btn_obj
   lv_obj_align(ui.no_btn, LV_ALIGN_CENTER, no_x, action_y);
   lv_obj_align(ui.confirm_btn, LV_ALIGN_CENTER, confirm_x, action_y);
 
-  lv_obj_add_event_cb(ui.no_btn, [](lv_event_t *) {
+  bind_navigation_button_action(ui.no_btn, [](lv_event_t *) {
     switch_confirmation_hide_modal();
-  }, LV_EVENT_CLICKED, nullptr);
+  }, nullptr);
   lv_obj_add_event_cb(ui.confirm_btn, [](lv_event_t *) {
     switch_confirmation_confirm();
   }, LV_EVENT_CLICKED, nullptr);

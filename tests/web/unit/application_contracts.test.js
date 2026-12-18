@@ -33,6 +33,21 @@ describe("browserless application contracts", () => {
     runApplicationContextTests();
   });
 
+  test("repeated settings updates share one minute-aligned preview timer", t => {
+    const { createAppStatusPreviewFeature } = loadTypescriptTest("src/webserver/application/app_status_preview.ts");
+    const timers = new Map();
+    t.mock.method(global, "setTimeout", (callback, delay) => {
+      const id = Symbol();
+      timers.set(id, { callback, delay });
+      return id;
+    });
+    t.mock.method(global, "clearTimeout", id => timers.delete(id));
+    const preview = createAppStatusPreviewFeature({ els: {} }, { now: () => new Date(12500) }, {}, {}, {});
+    for (let i = 0; i < 10; i++) preview.updateClock();
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()][0].delay, 47550);
+  });
+
   test("owns entity catalogue helpers as one explicit service", () => {
     const entities = createEntityStateFeature({
       actionCardStateEntity: () => "",
@@ -161,7 +176,8 @@ describe("browserless application contracts", () => {
     assert.match(preview, /export interface AppStatusPreviewFeature/);
     assert.match(preview, /export function createAppStatusPreviewFeature/);
     assert.match(preview, /sp-clockbar-subpage-title/);
-    assert.match(preview, /state\.buttons\[state\.editingSubpage - 1\]/);
+    assert.match(preview, /editorPageOwner\(state\.editingSubpage, state\.buttons, state\.subpages\)/);
+    assert.doesNotMatch(preview, /state\.buttons\[state\.editingSubpage - 1\]/);
     assert.match(entry, /statusPreview = createAppStatusPreviewFeature\(runtime, core, layout, environment, clockBarState\)/);
     assert.doesNotMatch(entry, /installAppStatusPreviewModule|appStatusPreviewCompatibilityGlobals/);
     assert.doesNotMatch(preview, /GlobalDescriptors|staticGlobal|appStatusPreviewCompatibilityGlobals/);
@@ -233,7 +249,7 @@ describe("browserless application contracts", () => {
     const globals = fs.readFileSync(path.join(ROOT, "src/webserver/runtime/application_globals.d.ts"), "utf8");
     assert.equal(fs.existsSync(path.join(ROOT, "src/webserver/runtime/layout_compatibility.ts")), false);
     assert.doesNotMatch(globals, /\bvar (?:NUM_SLOTS|TOTAL_SLOTS|GRID_COLS|GRID_ROWS):/);
-    assert.match(entry, /grid = createGridFeature\(configurationCodec, runtime, layout, entityState, requestApi, renderQueue\)/);
+    assert.match(entry, /grid = createGridFeature\(configurationCodec, runtime, layout, entityState, requestApi, renderQueue, \(\) => nativePanelConfig\.markLocalEdit\(\)\)/);
     assert.doesNotMatch(entry, /gridCompatibilityGlobals/);
     assert.doesNotMatch(grid, /GlobalDescriptors|staticGlobal|gridCompatibilityGlobals/);
     assert.doesNotMatch(globals, /\bvar (?:ctx|scheduleMainGridSave|cancelMainGridSave|applyButtonOrderValue|applyImportedButtonOrder|parseOrder|resolveIcon|serializeGrid|sizeClass|btnDisplayName):/);
@@ -354,7 +370,7 @@ describe("browserless application contracts", () => {
       assert.match(source, /registry\.register\(/, `${relativePath} should use the typed card registry`);
       assert.doesNotMatch(source, /\bregisterButtonType\s*\(/, `${relativePath} should not read ambient registration state`);
       assert.match(entry, new RegExp(
-        `${registrationFunction}\\(\\s*registry(?:,\\s*(?:context\\.(?:configuration\\.[A-Za-z]+|controllers\\.[A-Za-z]+|core|device\\.id)|lightCards|fields|cardUi))*[,]?\\s*\\)`,
+        `${registrationFunction}\\(\\s*registry(?:,\\s*(?:context\\.(?:configuration\\.[A-Za-z]+|controllers\\.[A-Za-z]+|dom\\.(?:document|fetch)|core|device\\.id)|lightCards|fields|cardUi))*[,]?\\s*\\)`,
       ));
     }
   });
@@ -556,7 +572,7 @@ describe("browserless application contracts", () => {
       assert.doesNotMatch(source, /\b(?:GlobalDescriptors|staticGlobal|liveGlobal)\b/);
     }
     for (const registration of ["registerPushCardTypes", "registerScreenLockCardTypes"]) {
-      assert.match(entry, new RegExp(`^  ${registration}\\(registry, fields\\);`, "m"));
+      assert.match(entry, new RegExp(`^  ${registration}\\(registry, fields(?:, [^\\n]+)?\\);`, "m"));
       assert.doesNotMatch(entry, new RegExp(`registerCompatibility\\(${registration}`));
     }
     assert.doesNotMatch(globals, /\bvar (?:PUSH_CARD_METADATA|SCREEN_LOCK_CARD_METADATA|pushActionSpec|pushDefaultIcon|pushDefaultIconOn):/);
@@ -728,7 +744,7 @@ describe("browserless application contracts", () => {
     const globals = fs.readFileSync(path.join(ROOT, "src/webserver/runtime/application_globals.d.ts"), "utf8");
     assert.doesNotMatch(card, /\b(?:GlobalDescriptors|staticGlobal|liveGlobal)\b/);
     assert.match(options, /mediaPlaylistSourceDefinitions/);
-    assert.match(entry, /registerMediaCardTypes\(registry, context\.configuration\.mediaOptions, context\.device\.id, fields, context\.controllers\.settingsUi, cardUi\);/);
+    assert.match(entry, /registerMediaCardTypes\(registry, context\.configuration\.mediaOptions, context\.configuration\.modalTabs, context\.device\.id, fields, context\.controllers\.settingsUi, cardUi\);/);
     assert.match(card, /deviceId: string/);
     assert.doesNotMatch(card, /\bDEVICE_ID\b/);
     assert.doesNotMatch(entry, /registerCompatibility\(registerMediaCardTypes/);
@@ -1062,7 +1078,9 @@ describe("browserless application contracts", () => {
     assert.match(settings, /iconPicker: ButtonSettingsIconPickerFeature/);
     assert.match(settings, /iconPicker\.init\(picker, currentVal, onSelect\)/);
     assert.match(context, /readonly iconPicker: ButtonSettingsIconPickerFeature/);
-    assert.match(entry, /createButtonSettingsIconPickerFeature\(dom\.document, \(\) => preview\.render\(\)\)/);
+    // Custom icon support comes from the capabilities request the native
+    // configuration client already makes, not a separate startup request.
+    assert.match(entry, /createButtonSettingsIconPickerFeature\(dom\.document, \(\) => preview\.renderDraft\(\),\s*\(\) => nativePanelConfig\.customIcons\(\)\)/);
     assert.doesNotMatch(entry, /installGlobals\(installButtonSettingsIconPickerModule/);
     assert.doesNotMatch(globals, /\bvar initIconPicker:/);
   });
@@ -1462,7 +1480,7 @@ describe("browserless application contracts", () => {
     assert.match(imagePreview, /import \{ PREVIEW_THEME_COLORS, previewEffectiveTheme \} from /);
     const styles = fs.readFileSync(path.join(ROOT, "src/webserver/application/styles.ts"), "utf8");
     assert.match(styles, /previewThemeCss\("Light"\)/);
-    assert.match(styles, /\.sp-empty-cell\{border:2px dashed color-mix\(in srgb,var\(--preview-text-muted\)/);
+    assert.match(styles, /\.sp-empty-cell\{--card-outline-color:color-mix\(in srgb,var\(--preview-text-muted\)/);
     const entry = fs.readFileSync(path.join(ROOT, "src/webserver/entry.ts"), "utf8");
     const globals = fs.readFileSync(path.join(ROOT, "src/webserver/runtime/application_globals.d.ts"), "utf8");
     assert.doesNotMatch(entry, /UiTokens/);

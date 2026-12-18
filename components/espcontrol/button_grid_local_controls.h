@@ -1,5 +1,9 @@
 #pragma once
 
+#include "entity_display_name.h"
+#include "page_local_sensor_feed.h"
+#include "page_local_relay_runtime.h"
+
 // Internal implementation detail for button_grid.h. Include button_grid.h from device YAML.
 
 inline void set_wrapped_button_label_text(lv_obj_t *label, const std::string &text);
@@ -105,6 +109,22 @@ inline std::vector<LocalSensorControl> &local_sensor_registry() {
   return sensors;
 }
 
+// Sensor dispatchers live for the device lifetime; widget bindings do not.
+inline void local_sensor_unregister_owner(lv_obj_t *owner) {
+  auto &registry = local_sensor_registry();
+  size_t write_index = 0;
+  for (size_t read_index = 0; read_index < registry.size(); ++read_index) {
+    if (registry[read_index].owner == owner) continue;
+    if (write_index != read_index) registry[write_index] = registry[read_index];
+    ++write_index;
+  }
+  registry.resize(write_index);
+}
+
+inline void local_sensor_owner_deleted(lv_event_t *event) {
+  local_sensor_unregister_owner(static_cast<lv_obj_t *>(lv_event_get_target(event)));
+}
+
 struct LocalSensorCallbackBinding {
   std::string key;
   bool is_text = false;
@@ -123,23 +143,31 @@ inline bool local_sensor_callback_registered(const std::string &key, bool is_tex
   return false;
 }
 
+inline void local_sensor_render_numeric(lv_obj_t *label, int precision, float value) {
+  if (!label) return;
+  if (!std::isfinite(value)) {
+    lv_label_set_display_text(label, "--");
+    return;
+  }
+  char buffer[32];
+  if (precision == 1) snprintf(buffer, sizeof(buffer), "%.1f", value);
+  else if (precision == 2) snprintf(buffer, sizeof(buffer), "%.2f", value);
+  else snprintf(buffer, sizeof(buffer), "%.0f", value);
+  lv_label_set_display_text(label, buffer);
+}
+
 inline bool local_sensor_apply_value(const std::string &key, float value) {
-  if (std::isnan(value)) return false;
-  bool applied = false;
+  bool applied = espcontrol::pages::page_local_sensor_feed().apply_number(key,value);
   for (const auto &control : local_sensor_registry()) {
     if (control.key != key || control.is_text || !control.sensor_lbl) continue;
-    char buffer[32];
-    if (control.precision == 1) snprintf(buffer, sizeof(buffer), "%.1f", value);
-    else if (control.precision == 2) snprintf(buffer, sizeof(buffer), "%.2f", value);
-    else snprintf(buffer, sizeof(buffer), "%.0f", value);
-    lv_label_set_display_text(control.sensor_lbl, buffer);
+    local_sensor_render_numeric(control.sensor_lbl, control.precision, value);
     applied = true;
   }
   return applied;
 }
 
 inline bool local_sensor_apply_text(const std::string &key, const std::string &value) {
-  bool applied = false;
+  bool applied = espcontrol::pages::page_local_sensor_feed().apply_text(key,value);
   for (const auto &control : local_sensor_registry()) {
     if (control.key != key || !control.is_text || !control.text_lbl) continue;
     set_wrapped_button_label_text(control.text_lbl, value);
@@ -225,17 +253,18 @@ class LocalSensorHandler : public esphome::web_server_idf::AsyncWebHandler {
       json += "}";
     };
     char oid_buf[128];
+    [[maybe_unused]] espcontrol::EntityDisplayName display_name;
 #ifdef USE_SENSOR
     for (auto *s : esphome::App.get_sensors()) {
       bool internal = (int) s->get_entity_category() != 0;
-      append(std::string(s->get_object_id_to(oid_buf).c_str()), std::string(s->get_name()),
+      append(std::string(s->get_object_id_to(oid_buf).c_str()), std::string(display_name.read(*s)),
              std::string(s->get_unit_of_measurement_ref()), "numeric", internal);
     }
 #endif
 #ifdef USE_TEXT_SENSOR
     for (auto *ts : esphome::App.get_text_sensors()) {
       bool internal = (int) ts->get_entity_category() != 0;
-      append(std::string(ts->get_object_id_to(oid_buf).c_str()), std::string(ts->get_name()),
+      append(std::string(ts->get_object_id_to(oid_buf).c_str()), std::string(display_name.read(*ts)),
              "", "text", internal);
     }
 #endif
@@ -316,10 +345,10 @@ inline void register_internal_relay(
   relays.push_back(r);
 }
 
-inline InternalRelayControl *find_internal_relay(const std::string &key) {
+inline InternalRelayControl *find_internal_relay(std::string_view key) {
   auto &relays = internal_relay_registry();
   for (auto &relay : relays) {
-    if (relay.key == key) return &relay;
+    if (std::string_view(relay.key) == key) return &relay;
   }
   return nullptr;
 }
@@ -375,7 +404,9 @@ inline void apply_internal_relay_parent_indicator(InternalRelayWatcher &w, bool 
   }
 }
 
-inline void notify_internal_relay_changed(const std::string &key, bool on) {
+inline void notify_internal_relay_changed(const std::string &key, bool on,
+                                          bool label_changed = false) {
+  espcontrol::pages::page_local_relay_feed().notify(key, on, label_changed);
   auto &watchers = internal_relay_watchers();
   for (auto &w : watchers) {
     if (w.key != key) continue;
@@ -424,7 +455,7 @@ inline void send_internal_relay_action(const std::string &key, bool push_mode) {
   }
   bool next = !internal_relay_state(key);
   if (relay->set_state) relay->set_state(next);
-  notify_internal_relay_changed(key, next);
+  notify_internal_relay_changed(key, internal_relay_state(key));
 }
 
 inline void send_internal_relay_action(const ParsedCfg &p) {

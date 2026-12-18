@@ -76,7 +76,9 @@ def run_self_test() -> int:
     expect_error(validate_card_contract(incomplete_runtime_capabilities), "must define every runtime capability exactly once")
 
     mismatched_subpage_capability = copy.deepcopy(card_contract)
-    mismatched_subpage_capability["runtime"]["specs"]["subpage"]["capabilities"]["subpage"] = True
+    mismatched_subpage_capability["runtime"]["specs"]["subpage"]["capabilities"]["subpage"] = not (
+        card_contract["runtime"]["specs"]["subpage"]["capabilities"]["subpage"]
+    )
     expect_error(validate_card_contract(mismatched_subpage_capability), "must match allowInSubpage")
 
     incomplete_runtime_modes = copy.deepcopy(card_contract)
@@ -100,7 +102,8 @@ def run_self_test() -> int:
 
     duplicate_storage = copy.deepcopy(card_contract)
     action_options = duplicate_storage["cards"]["action"]["options"]
-    action_options[1]["storage"] = ["large_numbers"]
+    state_option = next(option for option in action_options if option["name"] == "state_entity")
+    state_option["storage"] = ["large_numbers"]
     expect_error(validate_card_contract(duplicate_storage), "duplicates storage name")
 
     invalid_hook = copy.deepcopy(card_contract)
@@ -121,7 +124,9 @@ def run_self_test() -> int:
     expect_error(validate_card_contract(invalid_allowed_alias), "must map to an allowed value")
 
     invalid_condition = copy.deepcopy(card_contract)
-    invalid_condition["cards"]["sensor"]["options"][0]["applicability"][0]["operator"] = "matches"
+    sensor_options = invalid_condition["cards"]["sensor"]["options"]
+    condition = next(option["applicability"][0] for option in sensor_options if option.get("applicability"))
+    condition["operator"] = "matches"
     expect_error(validate_card_contract(invalid_condition), "must be equals, in, or present")
 
     invalid_subpage_codes = copy.deepcopy(card_contract)

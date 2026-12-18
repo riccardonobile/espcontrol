@@ -349,7 +349,8 @@ export function registerSensorCardTypes(
                 var iconName: any = b.icon && b.icon !== "Auto" ? iconSlug(b.icon) : "cog";
                 return {
                     iconHtml: '<span class="sp-btn-icon mdi mdi-' + iconName + '"></span>',
-                    labelHtml: cardBadgeLabelHtml(helpers, "State", SENSOR_CARD_METADATA.preview.textBadge),
+                    labelHtml: cardBadgeLabelHtml(helpers, helpers?.sensorSampleValue ?? "State", SENSOR_CARD_METADATA.preview.textBadge),
+                    labelEditable: false,
                 };
             }
             if (b.precision === "time") {
@@ -364,7 +365,9 @@ export function registerSensorCardTypes(
             var label: any = b.label || b.sensor || "Sensor";
             var unit: any = b.unit || "";
             var prec: any = parseInt(b.precision || "0", 10) || 0;
-            var sampleVal: any = (0).toFixed(prec);
+            const sample = helpers?.sensorSampleValue;
+            var sampleVal: any = sample == null ? (0).toFixed(prec)
+                : String(sample).trim() && Number.isFinite(Number(sample)) ? Number(sample).toFixed(prec) : "—";
             return {
                 iconHtml: cardSensorPreviewHtml(b, helpers, sampleVal, unit),
                 labelHtml: cardBadgeLabelHtml(helpers, label, SENSOR_CARD_METADATA.preview.numericBadge),
@@ -585,6 +588,7 @@ export function registerSensorCardTypes(
             return {
                 iconHtml: '<span class="sp-btn-icon mdi mdi-' + iconName + '"></span>',
                 labelHtml: cardBadgeLabelHtml(helpers, "State", SENSOR_CARD_METADATA.preview.numericBadge),
+                labelEditable: false,
             };
         }
         var label: any = b.label || b.entity || "Local Sensor";

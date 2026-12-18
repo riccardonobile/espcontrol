@@ -2,10 +2,16 @@
   "schemaVersion": 1,
   "productModelVersion": 2,
   "panelConfigDocumentVersion": 1,
+  "panelConfigReadVersions": [1, 2],
+  "panelConfigWriteVersion": 1,
+  "panelConfigReadNavigationDepth": 2,
+  "panelConfigWriteNavigationDepth": 1,
+  "panelConfigMinimumReaderRelease": null,
   "webAssetVersion": 2,
   "panelConfigCompatibility": {
-    "phase": "dual-write",
+    "phase": "native-only",
     "dualWriteStableReleases": 2,
-    "readImportOnlyStableReleases": 1
+    "readImportOnlyStableReleases": 1,
+    "legacyGatewayRelease": "v2.15.0"
   }
 }

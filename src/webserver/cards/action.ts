@@ -1,3 +1,4 @@
+import { preserveCardColorOptions } from "../model/config_primitives";
 import { state } from "../state/app_instance";
 import { iconSlug } from "../application/ui_primitives";
 import type { CardRegistry, CardUiServices } from "../application/card_registry";
@@ -128,7 +129,7 @@ export function registerActionCardTypes(
             b.icon = "Flash";
             b.icon_on = "Auto";
             b.precision = "";
-            b.options = "";
+            b.options = preserveCardColorOptions(b.options, "");
         },
         renderSettingsBeforeLabel: function (this: any, panel?: any, b?: any, slot?: any, helpers?: any) {
             normalizeActionCardConfig(b);
@@ -148,12 +149,12 @@ export function registerActionCardTypes(
                             helpers.saveField("unit", "");
                         }
                         if (actionCardIsOptionSelect(b)) {
-                            b.options = "";
-                            helpers.saveField("options", "");
+                            b.options = preserveCardColorOptions(b.options, "");
+                            helpers.saveField("options", b.options);
                         }
                         else if (actionCardIsLocal(b)) {
-                            b.options = "";
-                            helpers.saveField("options", "");
+                            b.options = preserveCardColorOptions(b.options, "");
+                            helpers.saveField("options", b.options);
                             if (!b.icon || b.icon === "Auto" || b.icon === "Flash") {
                                 b.icon = "Gesture Tap";
                                 helpers.saveField("icon", b.icon);
@@ -338,7 +339,7 @@ export function registerActionCardTypes(
             helpers.renderCardLargeNumbersToggle(numericSection, b, helpers, ACTION_CARD_METADATA);
             panel.appendChild(numericSection);
             function saveStateOptions(this: any) {
-                stateEntity = stateEntityInp.value;
+                stateEntity = helpers.entityValue(stateEntityInp);
                 stateUnit = stateUnitInp.value;
                 helpers.saveField("options", setActionCardStateOptions(b, stateEntity, stateMode, stateUnit, statePrecision));
             }
@@ -394,8 +395,8 @@ export function registerActionCardTypes(
             }
             if (actionCardIsOptionSelect(b)) {
                 return {
-                    iconHtml: cardSensorPreviewHtml(b, helpers, "Option", null),
-                    labelHtml: cardBadgeLabelHtml(helpers, label, ACTION_CARD_METADATA.preview.optionBadge),
+                    iconHtml: '<span class="sp-btn-icon mdi mdi-check"></span>',
+                    labelHtml: cardBadgeLabelHtml(helpers, label, ACTION_CARD_METADATA.preview.optionBadge, "Guest"),
                 };
             }
             var iconName: any = b.icon && b.icon !== "Auto" ? iconSlug(b.icon) : "flash";

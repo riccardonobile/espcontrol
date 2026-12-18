@@ -11,11 +11,39 @@ esphome:
   build_flags:
     - "-DLV_USE_BIDI=1"
     - '-DESPCONTROL_DEVICE_SLUG=\"${device_slug}\"'
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: |-
+            espcontrol::configure_display_capture(id(my_display), id(main_lvgl));
+            if (!espcontrol::display_touch_input().attach(*id(main_lvgl), *id(main_lvgl_touch), *id(my_touchscreen))) {
+              ESP_LOGW("touch", "Buffered input unavailable, keeping ESPHome touch handling");
+            }
+
+# Experimental discovery advertisement for the local EspControl integration.
+# ESPHome's normal `_esphomelib` service remains enabled for rollback and
+# existing installs; the additional service is what the POC config flow filters.
+mdns:
+  services:
+    - service: "_espcontrol"
+      protocol: "_tcp"
+      port: 6053
+      txt:
+        protocol: "1"
+        device_id: !lambda 'return get_mac_address();'
+        model: "${device_slug}"
+        web_port: "80"
 
 # This invisible widget enables LVGL's QR-code component in the configuration
 # ESPHome generates for every display. Build flags cannot enable LVGL features
 # because ESPHome's generated lv_conf.h deliberately overrides them.
 lvgl:
+  touchscreens:
+    - touchscreen_id: my_touchscreen
+      id: main_lvgl_touch
+      long_press_time: 3s
+  on_pause:
+    - lambda: espcontrol::display_touch_input().pause();
   top_layer:
     widgets:
       - qrcode:
@@ -70,6 +98,42 @@ api:
         cover_stop_cancel_pending_request();
 
 script:
+  - id: ha_reload_entry_after_firmware_change
+    then:
+      - lambda: |-
+          if (!ha_api_state_connected()) return;
+
+          const auto build_time = static_cast<uint32_t>(App.get_build_time());
+          auto &last_build_time = id(ha_last_connected_firmware_build);
+          if (build_time == 0 || last_build_time == build_time) return;
+
+          // A saved layout identifies existing panels upgrading from firmware
+          // that did not record its build time.
+          if (last_build_time != 0 || !id(button_order).state.empty()) {
+            char mac[esphome::MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+            esphome::get_mac_address_pretty_into_buffer(mac);
+
+            esphome::api::HomeassistantActionRequest request;
+            if (!ha_action_begin(request, "homeassistant.reload_config_entry", false, 0)) return;
+            request.variables.init(1);
+            request.data_template.init(1);
+            ha_action_add_variable(request, "panel_mac", mac);
+            // Every display exposes a backlight light. Match by hardware MAC
+            // so the request also works after renaming the device or entity.
+            ha_action_add_data_template(request, "entry_id", R"jinja(
+              {%- for entity in integration_entities('esphome') if entity.startswith('light.') -%}
+                {%- if ('mac', panel_mac | lower) in (device_attr(entity, 'connections') or []) -%}
+                  {{- config_entry_id(entity) -}}
+                  {%- break -%}
+                {%- endif -%}
+              {%- endfor -%}
+            )jinja");
+            if (!ha_action_send(request)) return;
+            ESP_LOGI("api", "Requested Home Assistant ESPHome entry reload after firmware update");
+          }
+          // Reloading reconnects the panel, so consume the request once per build.
+          last_build_time = build_time;
+
   # Only one connection's delayed recovery work may be alive at a time.
   # Diagnostic log clients must neither start nor cancel Home Assistant work.
   - id: ha_refresh_after_connect
@@ -115,6 +179,7 @@ script:
             - script.execute: backlight_recalc_sunrise_sunset
             - script.execute: screen_schedule_check
             - delay: 8s
+            - script.execute: ha_reload_entry_after_firmware_change
             - lambda: |-
                 if (ha_api_connected()) refresh_image_cards();
                 if (ha_api_state_connected()) {
@@ -122,6 +187,7 @@ script:
                   ha_flush_deferred_state_requests();
                 }
             - delay: 20s
+            - script.execute: ha_reload_entry_after_firmware_change
             - lambda: |-
                 if (ha_api_connected()) refresh_image_cards();
                 if (ha_api_state_connected()) {
@@ -129,11 +195,18 @@ script:
                   ha_flush_deferred_state_requests();
                 }
             - delay: 25s
+            - script.execute: ha_reload_entry_after_firmware_change
             - lambda: |-
                 if (ha_api_state_connected()) {
                   refresh_weather_forecast_cards();
                   ha_flush_deferred_state_requests();
                 }
+globals:
+  - id: ha_last_connected_firmware_build
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
+
 interval:
   - interval: 5s
     then:
@@ -151,6 +224,23 @@ logger:
   logs:
     light: WARN
     script: INFO
+  on_message:
+    level: DEBUG
+    then:
+      - lambda: espcontrol::record_diagnostic_log(message);
+
+switch:
+  - platform: template
+    id: espcontrol_diagnostics_enabled
+    name: "Diagnostics"
+    internal: true
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: espcontrol::set_diagnostics_enabled(true);
+    on_turn_off:
+      - lambda: espcontrol::set_diagnostics_enabled(false);
 
 http_request:
   id: http_req
@@ -217,6 +307,8 @@ select:
       - lambda: |-
           id(home_assistant_artwork_endpoint_mode).publish_state(x);
           id(cover_art_resolve_home_assistant_base_url).execute();
+          id(home_assistant_artwork_endpoint_status).update();
+          id(home_assistant_artwork_endpoint_health).update();
 
   - platform: template
     name: "${entity_home_assistant_artwork_protocol}"
@@ -279,6 +371,16 @@ text:
           id(cover_art_resolve_home_assistant_base_url).execute();
 
 text_sensor:
+  - platform: template
+    name: "Current page"
+    id: current_dashboard_page
+    icon: "mdi:page-layout-body"
+    update_interval: 1s
+    lambda: |-
+      const auto page = navigation_visible_dashboard_page(id(main_page)->obj);
+      if (page.empty() || page == id(current_dashboard_page).state) return {};
+      return page;
+
   - platform: template
     name: "${entity_home_assistant_artwork_endpoint_health}"
     internal: true

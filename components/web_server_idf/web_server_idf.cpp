@@ -7,11 +7,12 @@
 #include <cctype>
 #include <cinttypes>
 
+#include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/core/defines.h"
 
-#include "esp_tls_crypto.h"
+#include <mbedtls/base64.h>
 #ifdef USE_WEBSERVER_AUTH_DIGEST
 #include <esp_random.h>
 #include <esp_rom_md5.h>
@@ -31,7 +32,11 @@
 
 #ifdef USE_WEBSERVER
 #include "esphome/components/web_server/web_server.h"
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+#include "esphome/components/web_server/event_source.h"
+#else
 #include "esphome/components/web_server/list_entities.h"
+#endif
 #endif  // USE_WEBSERVER
 
 // Include socket headers after Arduino headers to avoid IPADDR_NONE/INADDR_NONE macro conflicts
@@ -51,6 +56,7 @@ static const char *const TAG = "web_server_idf";
 
 extern "C" void espcontrol_register_web_server_handlers(
     AsyncWebServer *server) __attribute__((weak));
+extern "C" bool espcontrol_native_configuration_generation(uint32_t *generation) __attribute__((weak));
 
 // Global instance to avoid guard variable (saves 8 bytes)
 // This is initialized at program startup before any threads
@@ -125,6 +131,25 @@ std::string firmware_version_json() {
   return out;
 }
 
+// Factory builds load the editor through this local script. The hosted
+// loader can still negotiate compatible updates, and the embedded editor
+// takes over when the browser is offline.
+bool handle_editor_loader_request(AsyncWebServerRequest *request) {
+  if (request->method() != HTTP_GET) return false;
+  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  if (request->url_to(url_buf) != "/espcontrol/editor.js") return false;
+  request->send(200, "text/javascript", R"js(
+(() => {
+  const target = new URL("https://jtenniswood.github.io/espcontrol/webserver/www.js");
+  target.search = new URL(document.currentScript.src).search;
+  const script = document.createElement("script");
+  script.src = target.href;
+  document.head.appendChild(script);
+})();
+)js");
+  return true;
+}
+
 bool handle_firmware_version_request(AsyncWebServerRequest *request) {
   if (request->method() != HTTP_GET) {
     return false;
@@ -182,6 +207,9 @@ int nonblocking_send(httpd_handle_t hd, int sockfd, const char *buf, size_t buf_
 }  // namespace
 
 void AsyncWebServer::safe_close_with_shutdown(httpd_handle_t hd, int sockfd) {
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+  AsyncStreamResponse::socket_closing(hd, sockfd);
+#endif
   // CRITICAL: Shut down receive BEFORE closing to prevent lwIP race conditions
   //
   // The race condition occurs because close() initiates lwIP teardown while
@@ -219,18 +247,14 @@ void AsyncWebServer::begin() {
   // P4 panels can overflow the ESP-IDF default while serving entity details.
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
-  // The S3 display has a much smaller internal-heap margin than P4 panels.
-  // Keep the configuration UI available while returning 4 KiB to the
-  // artwork/networking paths.
+  // Keep the smaller S3 stack for artwork and networking.
   config.stack_size = 12288;
-  config.max_open_sockets = 3;
 #else
   config.stack_size = 16384;
-  // Keep browser bursts from opening several web sessions at once. The config
-  // UI fetches details sequentially, so two client sockets are enough and leave
-  // more internal heap available for LVGL/display work on P4 panels.
-  config.max_open_sockets = 5;
 #endif
+  // Two live tabs each use a stream and a read socket. A reload can open
+  // a replacement connection before the previous one has closed.
+  config.max_open_sockets = 5;
   config.backlog_conn = 2;
   ESP_LOGI(TAG, "HTTP server policy: stack=%u sockets=%u", (unsigned) config.stack_size,
            (unsigned) config.max_open_sockets);
@@ -404,7 +428,7 @@ esp_err_t AsyncWebServer::request_handler(httpd_req_t *r) {
 }
 
 esp_err_t AsyncWebServer::request_handler_(AsyncWebServerRequest *request) const {
-  if (handle_firmware_version_request(request)) {
+  if (handle_firmware_version_request(request) || handle_editor_loader_request(request)) {
     return ESP_OK;
   }
   for (auto *handler : this->handlers_) {
@@ -419,10 +443,18 @@ esp_err_t AsyncWebServer::request_handler_(AsyncWebServerRequest *request) const
     this->on_not_found_(request);
     return ESP_OK;
   }
-  return ESP_ERR_NOT_FOUND;
+  // The wildcard URI handler must answer probes for optional entity domains.
+  // Returning an IDF error here closes the connection without an HTTP response.
+  request->send(404);
+  return ESP_OK;
 }
 
 AsyncWebServerRequest::~AsyncWebServerRequest() {
+#ifdef USE_WEBSERVER_OTA
+  if (this->on_disconnect_) {
+    this->on_disconnect_();
+  }
+#endif
   delete this->rsp_;
   for (auto *param : this->params_) {
     delete param;  // NOLINT(cppcoreguidelines-owning-memory)
@@ -433,6 +465,15 @@ bool AsyncWebServerRequest::hasHeader(const char *name) const { return request_h
 
 optional<std::string> AsyncWebServerRequest::get_header(const char *name) const {
   return request_get_header(*this, name);
+}
+
+size_t AsyncWebServerRequest::get_header_to(const char *name, std::span<char> buf) const {
+  const size_t len = httpd_req_get_hdr_value_len(this->req_, name);
+  if (len == 0)
+    return 0;
+  if (len >= buf.size() || httpd_req_get_hdr_value_str(this->req_, name, buf.data(), buf.size()) != ESP_OK)
+    return SIZE_MAX;
+  return len;
 }
 
 StringRef AsyncWebServerRequest::url_to(std::span<char, URL_BUF_SIZE> buffer) const {
@@ -455,18 +496,73 @@ void AsyncWebServerRequest::redirect(const std::string &url) {
   httpd_resp_send(*this, nullptr, 0);
 }
 
-void AsyncWebServerRequest::init_response_(AsyncWebServerResponse *rsp, int code, const char *content_type) {
-  // Set status code - use constants for common codes, default to 500 for unknown codes
+AsyncWebServerResponse *AsyncWebServerRequest::beginResponse(int code, const char *content_type, const uint8_t *data,
+                                                            size_t data_size) {
+  const char *etag = nullptr;
+#if defined(USE_WEBSERVER_JS_INCLUDE) && defined(ESPCONTROL_EDITOR_ETAG)
+  // ESPHome has already routed and authenticated this response. Only the
+  // embedded script may be reused, never configuration, HTML or error pages.
+  if (code == 200 && method() == HTTP_GET && data == ESPHOME_WEBSERVER_JS_INCLUDE) {
+    etag = ESPCONTROL_EDITOR_ETAG;
+    char validator[sizeof(ESPCONTROL_EDITOR_ETAG)];
+    const size_t length = get_header_to("If-None-Match", validator);
+    // Browsers return our single weak tag. A missing, stale or oversized
+    // validator safely falls back to the complete script.
+    if (length == sizeof(validator) - 1 && memcmp(validator, etag, length) == 0) {
+      code = 304;
+      // IDF writes Content-Length from data_size and only sends a body for
+      // non-null data. A 304 must advertise the same length as the full 200.
+      data = nullptr;
+    }
+  }
+#endif
+  auto *res = new AsyncWebServerResponseProgmem(this, data, data_size);  // NOLINT(cppcoreguidelines-owning-memory)
+  init_response_(res, code, content_type, etag);
+  return res;
+}
+
+void AsyncWebServerRequest::init_response_(AsyncWebServerResponse *rsp, int code, const char *content_type,
+                                           const char *etag) {
+  // Set status code. Keep the complete set used by custom handlers here; the
+  // old adapter silently converted every less-common status to HTTP 500,
+  // which made structured catalog errors indistinguishable from server bugs.
   const char *status;
   switch (code) {
     case 200:
       status = HTTPD_200;
+      break;
+    case 304:
+      status = "304 Not Modified";
+      break;
+    case 400:
+      status = "400 Bad Request";
+      break;
+    case 401:
+      status = "401 Unauthorized";
+      break;
+    case 403:
+      status = "403 Forbidden";
+      break;
+    case 408:
+      status = "408 Request Timeout";
       break;
     case 404:
       status = HTTPD_404;
       break;
     case 409:
       status = HTTPD_409;
+      break;
+    case 429:
+      status = "429 Too Many Requests";
+      break;
+    case 502:
+      status = "502 Bad Gateway";
+      break;
+    case 503:
+      status = "503 Service Unavailable";
+      break;
+    case 504:
+      status = "504 Gateway Timeout";
       break;
     default:
       status = HTTPD_500;
@@ -478,7 +574,12 @@ void AsyncWebServerRequest::init_response_(AsyncWebServerResponse *rsp, int code
     httpd_resp_set_type(*this, content_type);
   }
   httpd_resp_set_hdr(*this, "Accept-Ranges", "none");
-  apply_no_cache_headers(*this);
+  if (etag) {
+    httpd_resp_set_hdr(*this, "Cache-Control", "private, no-cache");
+    httpd_resp_set_hdr(*this, "ETag", etag);
+  } else {
+    apply_no_cache_headers(*this);
+  }
 
   for (const auto &header : DefaultHeaders::Instance().headers_) {
     httpd_resp_set_hdr(*this, header.name, header.value);
@@ -844,14 +945,16 @@ bool AsyncWebServerRequest::authenticate(const char *username, const char *passw
   constexpr size_t max_digest_len = 350;
   char digest[max_digest_len];
   size_t out;
-  esp_crypto_base64_encode(reinterpret_cast<uint8_t *>(digest), max_digest_len, &out,
-                           reinterpret_cast<const uint8_t *>(user_info), user_info_len);
+  if (mbedtls_base64_encode(reinterpret_cast<uint8_t *>(digest), max_digest_len, &out,
+                            reinterpret_cast<const uint8_t *>(user_info), user_info_len) != 0) {
+    return false;
+  }
 
   // Constant-time comparison to avoid timing side channels.
   // No early return on length mismatch — the length difference is folded
   // into the accumulator so any mismatch is rejected.
   const char *provided = auth_str + auth_prefix_len;
-  size_t digest_len = out;  // length from esp_crypto_base64_encode
+  const size_t digest_len = out;
   // Derive provided_len from the already-sized std::string rather than
   // rescanning with strlen (avoids attacker-controlled scan length).
   size_t provided_len = auth.value().size() - auth_prefix_len;
@@ -963,36 +1066,265 @@ void AsyncWebServerResponse::addHeader(const char *name, const char *value) {
   httpd_resp_set_hdr(*this->req_, name, value);
 }
 
-void AsyncResponseStream::print(float value) {
-  // Use stack buffer to avoid temporary string allocation
-  // Size: sign (1) + digits (10) + decimal (1) + precision (6) + exponent (5) + null (1) = 24, use 32 for safety
-  char buf[32];
-  int len = snprintf(buf, sizeof(buf), "%f", value);
-  this->content_.append(buf, len);
-}
+void AsyncResponseStream::print(float value) { this->printf("%f", value); }
 
 void AsyncResponseStream::printf(const char *fmt, ...) {
+  // Most fields (including individual Wi-Fi scan results) fit in one pass.
+  // snprintf returns the required length even when its output was truncated.
+  char buffer[96];
   va_list args;
-
   va_start(args, fmt);
-  const int length = vsnprintf(nullptr, 0, fmt, args);
+  const int length = vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
-  if (length < 0) {
+  if (length <= 0)
+    return;
+  if (static_cast<size_t>(length) < sizeof(buffer)) {
+    content_.append(buffer, length);
     return;
   }
 
-  std::string str;
-  str.resize(length + 1);
-
+  // Format longer fields directly into the response, including space for NUL.
+  const size_t offset = content_.size();
+  content_.resize(offset + length + 1);
   va_start(args, fmt);
-  vsnprintf(str.data(), str.size(), fmt, args);
+  const int written = vsnprintf(content_.data() + offset, length + 1, fmt, args);
   va_end(args);
-  str.resize(length);
-
-  this->print(str);
+  content_.resize(written == length ? offset + length : offset);
 }
 
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+// Stream transport follows ESPHome 2026.12.0b1's web_server_idf.
+using web_server_base::advance_iovecs;
+using web_server_base::write_stream_head;
+
+void AsyncStreamResponse::begin(AsyncWebServerRequest *request, const char *status, const char *content_type,
+                                std::span<const HttpHeader> headers, const char *body) {
+  httpd_req_t *req = *request;
+  // Same head httpd_resp_send_chunk() writes, without its first chunk. Blocking sends: the session's non-blocking
+  // send override is not installed yet.
 #ifdef USE_WEBSERVER
+  char url[AsyncWebServerRequest::URL_BUF_SIZE];
+  this->panel_events_ = std::strcmp(content_type, "text/event-stream") == 0 && request->url_to(url) == "/events";
+#endif
+  const int fd = httpd_req_to_sockfd(req);
+  const auto &defaults = DefaultHeaders::Instance().headers_;
+  const bool head_sent = write_stream_head<struct iovec>(
+      [fd](struct iovec *iov, int count) {
+        while (count > 0) {
+          struct msghdr msg{};
+          msg.msg_iov = iov;
+          msg.msg_iovlen = count;
+          const ssize_t sent = sendmsg(fd, &msg, 0);
+          if (sent <= 0) {
+            return false;
+          }
+          advance_iovecs(iov, count, sent);
+        }
+        return true;
+      },
+      status, content_type, headers, std::span<const HttpHeader>(defaults.data(), defaults.size()), body);
+
+  req->sess_ctx = this;
+  req->free_ctx = AsyncStreamResponse::destroy;
+
+  this->hd_ = req->handle;
+  this->fd_.store(fd);
+
+  // Use non-blocking send to prevent watchdog timeouts when TCP buffers are full
+  httpd_sess_set_send_override(this->hd_, fd, nonblocking_send);
+
+  if (!head_sent) {
+    // A partly sent head must not be continued by later writes. close() is main loop only, so shut the socket
+    // down here; the first write() then fails and closes the stream, and httpd frees the session as usual.
+    shutdown(fd, SHUT_RDWR);
+  }
+}
+
+// Held around a stream's ownership check and send, and while its socket is marked closed.
+// Created at boot, so no allocation can fail once requests arrive.
+static Mutex stream_send_mutex;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+void AsyncStreamResponse::socket_closing(httpd_handle_t hd, int fd) {
+  // Only streams set a session context
+  auto *rsp = static_cast<AsyncStreamResponse *>(httpd_sess_get_ctx(hd, fd));
+  if (rsp == nullptr)
+    return;
+  LockGuard guard{stream_send_mutex};
+  rsp->socket_closed_ = true;
+}
+
+void AsyncStreamResponse::destroy(void *ptr) {
+  auto *rsp = static_cast<AsyncStreamResponse *>(ptr);
+  int fd = rsp->fd_.exchange(0);  // Atomically get and clear fd
+  ESP_LOGD(TAG, "Stream connection closed (fd: %d)", fd);
+  // Mark as dead - the owner deletes it from the main loop once safe_to_delete().
+  // httpd will call our custom close_fn (safe_close_with_shutdown) which handles
+  // shutdown() before close() to prevent lwIP race conditions
+}
+
+void AsyncStreamResponse::close() {
+  if (!this->loop_flags_.close_requested) {
+    this->loop_flags_.close_requested = true;
+    this->next_close_attempt_ms_ = App.get_loop_component_start_time();
+  }
+  this->process_close_();
+}
+
+void AsyncStreamResponse::loop() {
+  if (this->loop_flags_.close_requested) {
+    this->process_close_();
+  } else {
+    this->refresh_lru_();
+#ifdef USE_WEBSERVER
+    // ESPHome owns event framing and backpressure. Retry per connected editor
+    // until its event stream accepts the latest durable configuration generation.
+    uint32_t generation = 0;
+    if (this->panel_events_ && this->is_attached() && espcontrol_native_configuration_generation &&
+        espcontrol_native_configuration_generation(&generation) &&
+        (!this->configuration_generation_sent_ || this->configuration_generation_ != generation)) {
+      char message[40];
+      const int length = std::snprintf(message, sizeof(message), "{\"generation\":%" PRIu32 "}", generation);
+      auto *events = static_cast<web_server::AsyncEventSourceResponse *>(this);
+      if (events->try_send_nodefer(message, length, "panel-config")) {
+        this->configuration_generation_ = generation;
+        this->configuration_generation_sent_ = true;
+      }
+    }
+#endif
+  }
+}
+
+void AsyncStreamResponse::process_close_() {
+  if (!this->loop_flags_.close_requested || this->close_work_queued_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const int fd = this->fd_.load();
+  if (fd == 0) {
+    return;
+  }
+
+  const uint32_t now = App.get_loop_component_start_time();
+  if (static_cast<int32_t>(now - this->next_close_attempt_ms_) < 0) {
+    return;
+  }
+
+  // Queue an identity-checked shutdown on the HTTPD task. The public
+  // httpd_sess_trigger_close() queues only a reusable fd/session slot and can
+  // therefore close a new client if the original peer disconnects meanwhile.
+  this->close_work_queued_.store(true, std::memory_order_release);
+  const esp_err_t err = httpd_queue_work(this->hd_, &AsyncStreamResponse::close_session_work, this);
+  this->next_close_attempt_ms_ = now + (err == ESP_OK ? CLOSE_CONFIRM_INTERVAL_MS : CLOSE_RETRY_INTERVAL_MS);
+  if (err == ESP_OK) {
+    return;
+  }
+
+  this->close_work_queued_.store(false, std::memory_order_release);
+  if (!this->loop_flags_.close_retry_warning_logged) {
+    ESP_LOGW(TAG, "Failed to queue stream close (%s); retrying", esp_err_to_name(err));
+    this->loop_flags_.close_retry_warning_logged = true;
+  }
+}
+
+void AsyncStreamResponse::refresh_lru_() {
+  // httpd only advances a session's LRU counter when a request arrives, and a stream receives one
+  // request ever, so the purge that frees a socket for a new client would evict the live streams first.
+  // The HTTPD task owns the session table, so the refresh runs there.
+  // A stalled stream is the socket the purge should take, and a zeroed fd has no session left to refresh.
+  if (this->stall_.is_running() || this->fd_.load() == 0)
+    return;
+  const uint32_t now = App.get_loop_component_start_time();
+  if (now - this->last_lru_refresh_ms_ < LRU_REFRESH_INTERVAL_MS ||
+      this->lru_work_queued_.load(std::memory_order_acquire)) {
+    return;
+  }
+  this->last_lru_refresh_ms_ = now;  // a full queue also waits for the next interval
+  this->lru_work_queued_.store(true, std::memory_order_release);
+  if (httpd_queue_work(this->hd_, &AsyncStreamResponse::refresh_lru_work, this) != ESP_OK) {
+    this->lru_work_queued_.store(false, std::memory_order_release);
+  }
+}
+
+void AsyncStreamResponse::refresh_lru_work(void *arg) {
+  auto *response = static_cast<AsyncStreamResponse *>(arg);
+  const int fd = response->fd_.load();
+  if (response->owns_session_(fd)) {
+    httpd_sess_update_lru_counter(response->hd_, fd);
+  }
+  // Release self only after the HTTPD-task callback has finished every access.
+  response->lru_work_queued_.store(false, std::memory_order_release);
+}
+
+void AsyncStreamResponse::close_session_work(void *arg) {
+  auto *response = static_cast<AsyncStreamResponse *>(arg);
+  const int fd = response->fd_.load();
+  if (response->owns_session_(fd)) {
+    // The HTTPD task remains the session owner. Shutting the socket down makes
+    // its next select/recv path delete the session and invoke destroy().
+    shutdown(fd, SHUT_RDWR);
+  }
+
+  // Release self only after the HTTPD-task callback has finished every access.
+  response->close_work_queued_.store(false, std::memory_order_release);
+}
+
+ssize_t AsyncStreamResponse::write(struct iovec *iov, int iovcnt) {
+  if (this->loop_flags_.close_requested) {
+    return -1;
+  }
+  // Nothing to send is not a stall
+  if (web_server_base::iovecs_total(iov, iovcnt) == 0) {
+    return 0;
+  }
+  // httpd closes the socket before it clears the session, so the fd number may already be a new client's.
+  // Treated as would-block; the stall timer ends a session that never becomes ours again.
+  const int fd = this->fd_.load();
+  // httpd freed the session, so the stream can never send again
+  if (fd == 0) {
+    this->close();
+    return -1;
+  }
+  ssize_t sent = 0;
+  int err = 0;
+  {
+    // Held across the check and the send, so socket_closing() cannot close the socket in between
+    LockGuard guard{stream_send_mutex};
+    if (!this->socket_closed_ && this->owns_session_(fd)) {
+      struct msghdr msg{};
+      msg.msg_iov = iov;
+      msg.msg_iovlen = iovcnt;
+      sent = sendmsg(fd, &msg, MSG_DONTWAIT);
+      err = errno;
+    }
+  }
+  if (sent > 0) {
+    this->stall_.clear();
+    return sent;
+  }
+  if (sent < 0 && err != EAGAIN && err != EWOULDBLOCK) {
+    ESP_LOGD(TAG, "send error: errno %d", err);
+    this->close();
+    return -1;
+  }
+  // Socket buffer full, try again later; a socket that stays full past the stall timeout is closed
+  return this->stall_or_close_(LOG_STR("without send progress")) ? -1 : 0;
+}
+
+bool AsyncStreamResponse::stall_or_close_(const LogString *reason) {
+  const uint32_t now = App.get_loop_component_start_time();
+  if (!this->stall_.start_or_expired(now, SEND_STALL_TIMEOUT_MS)) {
+    return false;
+  }
+  ESP_LOGW(TAG, "Closing stuck stream after %" PRIu32 " ms %s", this->stall_.elapsed(now), LOG_STR_ARG(reason));
+  this->close();
+  return true;
+}
+
+ssize_t AsyncStreamResponse::write(const void *data, size_t len) {
+  struct iovec iov = {const_cast<void *>(data), len};
+  return this->write(&iov, 1);
+}
+
+#elif defined(USE_WEBSERVER)
 AsyncEventSource::~AsyncEventSource() {
   for (auto *ses : this->sessions_) {
     delete ses;  // NOLINT(cppcoreguidelines-owning-memory)
@@ -1002,13 +1334,16 @@ AsyncEventSource::~AsyncEventSource() {
 void AsyncEventSource::handleRequest(AsyncWebServerRequest *request) {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,clang-analyzer-cplusplus.NewDeleteLeaks)
   auto *rsp = new AsyncEventSourceResponse(request, this, this->web_server_);
-  if (this->on_connect_) {
-    this->on_connect_(rsp);
-  }
-  this->sessions_.push_back(rsp);
-  // Wake up WebServer::loop() to drain deferred event queues for this client.
-  // Safe from httpd task context via the pending_enable_loop_ flag.
-  this->web_server_->enable_loop_soon_any_context();
+  // Request dispatch runs on httpd's task. Only the main loop may mutate or
+  // iterate sessions_; adding here can race a vector reallocation or cleanup.
+  App.scheduler.set_timeout(this->web_server_, static_cast<const char *>(nullptr), 0, [this, rsp]() {
+    this->sessions_.push_back(rsp);
+    if (rsp->fd_.load() != 0 && this->on_connect_) {
+      this->on_connect_(rsp);
+    }
+    // Also wake cleanup if the browser disconnected before this handoff ran.
+    this->web_server_->enable_loop_soon_any_context();
+  });
 }
 
 bool AsyncEventSource::loop() {
@@ -1018,7 +1353,7 @@ bool AsyncEventSource::loop() {
   for (size_t i = 0; i < this->sessions_.size();) {
     auto *ses = this->sessions_[i];
     // If the session has a dead socket (marked by destroy callback)
-    if (ses->fd_.load() == 0) {
+    if (ses->fd_.load() == 0 && !ses->close_work_pending_.load() && !ses->lru_work_pending_.load()) {
       ESP_LOGD(TAG, "Removing dead event source session");
       delete ses;  // NOLINT(cppcoreguidelines-owning-memory)
       // Remove by swapping with last element (O(1) removal, order doesn't matter for sessions)
@@ -1043,9 +1378,12 @@ void AsyncEventSource::try_send_nodefer(const char *message, size_t message_len,
 
 void AsyncEventSource::deferrable_send_state(void *source, const char *event_type,
                                              message_generator_t *message_generator) {
-  // Skip if no connected clients to avoid unnecessary processing
-  if (this->empty())
+  // ESPHome sends each iterator's initial details through this shared source.
+  // A second tab must not replay the full listing to already connected tabs.
+  if (this->listing_session_ && event_type && strcmp(event_type, "state_detail_all") == 0) {
+    this->listing_session_->deferrable_send_state(source, event_type, message_generator);
     return;
+  }
   for (auto *ses : this->sessions_) {
     if (ses->fd_.load() != 0) {  // Skip dead sessions
       ses->deferrable_send_state(source, event_type, message_generator);
@@ -1101,12 +1439,6 @@ AsyncEventSourceResponse::AsyncEventSourceResponse(const AsyncWebServerRequest *
 #endif
 
   this->entities_iterator_.begin(ws->include_internal_);
-
-  // just dump them all up-front and take advantage of the deferred queue
-  //     on second thought that takes too long, but leaving the commented code here for debug purposes
-  // while(!this->entities_iterator_.completed()) {
-  //  this->entities_iterator_.advance();
-  //}
 }
 
 void AsyncEventSourceResponse::destroy(void *ptr) {
@@ -1119,34 +1451,101 @@ void AsyncEventSourceResponse::destroy(void *ptr) {
   // shutdown() before close() to prevent lwIP race conditions
 }
 
-// helper for allowing only unique entries in the queue
 void AsyncEventSourceResponse::deq_push_back_with_dedup_(void *source, message_generator_t *message_generator) {
-  DeferredEvent item(source, message_generator);
-
-  // Use range-based for loop instead of std::find_if to reduce template instantiation overhead and binary size
-  for (auto &event : this->deferred_queue_) {
-    if (event == item) {
-      return;  // Already in queue, no need to update since items are equal
-    }
+  const DeferredEvent item(source, message_generator);
+  // Only unsent entries can absorb a new update. A source already delivered
+  // during this backlog must be able to join the end of the queue again.
+  for (size_t i = deferred_head_; i < deferred_queue_.size(); ++i) {
+    if (deferred_queue_[i] == item)
+      return;
   }
-  this->deferred_queue_.push_back(item);
+  // Reuse consumed slots before growing the vector, without shifting every
+  // remaining item after every send.
+  if (deferred_head_ && deferred_queue_.size() == deferred_queue_.capacity()) {
+    deferred_queue_.erase(deferred_queue_.begin(), deferred_queue_.begin() + deferred_head_);
+    deferred_head_ = 0;
+  }
+  deferred_queue_.push_back(item);
+}
+
+json::SerializationBuffer<> AsyncEventSourceResponse::generate_state_json_(void *source,
+                                                                         message_generator_t *message_generator) {
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 10, 0)
+  // ESPHome 2026.10 fills a caller-owned builder instead of returning JSON.
+  json::JsonBuilder builder;
+  message_generator(this->web_server_, source, builder);
+  return builder.serialize();
+#else
+  return message_generator(this->web_server_, source);
+#endif
 }
 
 void AsyncEventSourceResponse::process_deferred_queue_() {
-  while (!deferred_queue_.empty()) {
-    DeferredEvent &de = deferred_queue_.front();
-    auto message = de.message_generator_(web_server_, de.source_);
-    if (this->try_send_nodefer(message.c_str(), message.size(), "state")) {
-      // O(n) but memory efficiency is more important than speed here which is why std::vector was chosen
-      deferred_queue_.erase(deferred_queue_.begin());
-    } else {
-      break;
+  for (size_t sent = 0; sent < MAX_STATES_PER_LOOP && !deferred_queue_.empty() && ready_to_send_(); ++sent) {
+    const DeferredEvent item = deferred_queue_[deferred_head_];
+    auto message = generate_state_json_(item.source_, item.message_generator_);
+    if (!try_send_nodefer(message.c_str(), message.size(), "state"))
+      return;
+    if (++deferred_head_ == deferred_queue_.size()) {
+      deferred_queue_.clear();
+      deferred_head_ = 0;
     }
   }
 }
 
+// IDF tracks incoming requests, so a healthy stream otherwise ages out
+// before an idle keep-alive connection. Only httpd may touch its session table.
+void AsyncEventSourceResponse::refresh_lru_() {
+  const uint32_t now = millis();
+  if (now - last_lru_refresh_ms_ < LRU_REFRESH_INTERVAL_MS || lru_work_pending_.load())
+    return;
+  last_lru_refresh_ms_ = now;
+  lru_work_pending_.store(true);
+  if (httpd_queue_work(hd_, refresh_lru_callback_, this) != ESP_OK)
+    lru_work_pending_.store(false);
+}
+
+void AsyncEventSourceResponse::refresh_lru_callback_(void *arg) {
+  auto *rsp = static_cast<AsyncEventSourceResponse *>(arg);
+  const int fd = rsp->fd_.load();
+  if (fd != 0 && httpd_sess_get_ctx(rsp->hd_, fd) == rsp)
+    httpd_sess_update_lru_counter(rsp->hd_, fd);
+  // The main loop may delete the response as soon as this flag clears.
+  rsp->lru_work_pending_.store(false);
+}
+
+void AsyncEventSourceResponse::close_() {
+  this->close_requested_ = true;
+  const int fd = this->fd_.load();
+  if (fd == 0 || this->close_queued_) {
+    return;
+  }
+  // Keep this object alive through the queued work even if free_ctx runs
+  // first. IDF's trigger_close queues a reusable sock_db slot pointer, which
+  // could close a new client if that slot is recycled before the work runs.
+  this->close_work_pending_.store(true);
+  if (httpd_queue_work(this->hd_, AsyncEventSourceResponse::close_callback_, this) == ESP_OK) {
+    this->close_queued_ = true;
+  } else {
+    this->close_work_pending_.store(false);
+  }
+}
+
+void AsyncEventSourceResponse::close_callback_(void *arg) {
+  auto *rsp = static_cast<AsyncEventSourceResponse *>(arg);
+  const int fd = rsp->fd_.load();
+  // Both the context check and shutdown run on httpd's task, so a natural
+  // disconnect/reconnect cannot recycle the socket between these operations.
+  if (fd != 0 && httpd_sess_get_ctx(rsp->hd_, fd) == rsp) {
+    shutdown(fd, SHUT_RDWR);
+  }
+  // The next server read observes EOF and invokes free_ctx. Only the main
+  // loop deletes the response, after both free_ctx and this callback finish.
+  rsp->close_work_pending_.store(false);
+}
+
 void AsyncEventSourceResponse::process_buffer_() {
-  if (event_buffer_.empty()) {
+  if (this->fd_.load() == 0 || this->close_requested_ || event_buffer_.empty()) {
     return;
   }
   if (event_bytes_sent_ == event_buffer_.size()) {
@@ -1161,26 +1560,22 @@ void AsyncEventSourceResponse::process_buffer_() {
   if (bytes_sent == HTTPD_SOCK_ERR_TIMEOUT) {
     // EAGAIN/EWOULDBLOCK - socket buffer full, try again later
     // NOTE: Similar logic exists in web_server/web_server.cpp in DeferredUpdateEventSource::process_deferred_queue_()
-    // The implementations differ due to platform-specific APIs (HTTPD_SOCK_ERR_TIMEOUT vs DISCARDED, fd_.store(0) vs
-    // close()), but the failure counting and timeout logic should be kept in sync. If you change this logic, also
+    // The implementations differ due to platform-specific APIs (HTTPD_SOCK_ERR_TIMEOUT vs DISCARDED),
+    // but the failure counting and timeout logic should be kept in sync. If you change this logic, also
     // update the Arduino implementation.
     this->consecutive_send_failures_++;
     if (this->consecutive_send_failures_ >= MAX_CONSECUTIVE_SEND_FAILURES) {
       // Too many failures, connection is likely dead
       ESP_LOGW(TAG, "Closing stuck EventSource connection after %" PRIu16 " failed sends",
                this->consecutive_send_failures_);
-      this->fd_.store(0);  // Mark for cleanup
-      this->deferred_queue_.clear();
+      this->close_();
     }
     return;
   }
-  if (bytes_sent == HTTPD_SOCK_ERR_FAIL) {
-    // Real socket error - connection will be closed by httpd and destroy callback will be called
-    return;
-  }
   if (bytes_sent <= 0) {
-    // Unexpected error or zero bytes sent
-    ESP_LOGW(TAG, "Unexpected send result: %d", bytes_sent);
+    // These sends happen outside request dispatch, so httpd will not see the
+    // failure and close the session for us. Release its socket explicitly.
+    this->close_();
     return;
   }
 
@@ -1201,22 +1596,50 @@ void AsyncEventSourceResponse::process_buffer_() {
 }
 
 void AsyncEventSourceResponse::loop() {
+  if (this->close_requested_) {
+    this->close_();
+    return;
+  }
+  // Retry a partial send once per loop. While blocked, leave queued state
+  // lazy and pause the initial listing instead of accumulating more work.
   process_buffer_();
-  process_deferred_queue_();
-  if (!this->entities_iterator_.completed())
-    this->entities_iterator_.try_advance(1);
+  if (!ready_to_send_())
+    return;
+  // Leave blocked clients eligible for eviction.
+  refresh_lru_();
+  if (!deferred_queue_.empty()) {
+    process_deferred_queue_();
+    if (!ready_to_send_() || !entities_iterator_.completed())
+      return;
+  }
+  if (!entities_iterator_.completed()) {
+    // Slow display loops otherwise stretch a full listing over tens of seconds.
+    // Stop between individual entries as soon as the socket stops accepting data.
+    server_->listing_session_ = this;
+    for (size_t step = 0; step < MAX_STATES_PER_LOOP && ready_to_send_() && !entities_iterator_.completed(); ++step)
+      entities_iterator_.try_advance(1);
+    server_->listing_session_ = nullptr;
+    return;
+  }
+  // Native-only edits may leave every compatibility text entity unchanged.
+  // Retry under backpressure and coalesce to the newest durable generation.
+  uint32_t generation = 0;
+  if (espcontrol_native_configuration_generation &&
+      espcontrol_native_configuration_generation(&generation) &&
+      (!configuration_generation_sent_ || configuration_generation_ != generation)) {
+    char message[40];
+    const int length = std::snprintf(message, sizeof(message), "{\"generation\":%" PRIu32 "}", generation);
+    if (this->try_send_nodefer(message, length, "panel-config")) {
+      configuration_generation_ = generation;
+      configuration_generation_sent_ = true;
+    }
+  }
 }
 
 bool AsyncEventSourceResponse::try_send_nodefer(const char *message, size_t message_len, const char *event, uint32_t id,
                                                 uint32_t reconnect) {
-  if (this->fd_.load() == 0) {
+  if (!ready_to_send_())
     return false;
-  }
-  process_buffer_();
-  if (!event_buffer_.empty()) {
-    // there is still pending event data to send first
-    return false;
-  }
 
   // 8 spaces are standing in for the hexidecimal chunk length to print later
   const char chunk_len_header[] = "        " CRLF_STR;
@@ -1341,40 +1764,35 @@ bool AsyncEventSourceResponse::try_send_nodefer(const char *message, size_t mess
   event_bytes_sent_ = 0;
   process_buffer_();
 
-  return true;
+  return this->fd_.load() != 0 && !this->close_requested_;
 }
 
 void AsyncEventSourceResponse::deferrable_send_state(void *source, const char *event_type,
                                                      message_generator_t *message_generator) {
-  // allow all json "details_all" to go through before publishing bare state events, this avoids unnamed entries showing
-  // up in the web GUI and reduces event load during initial connect
-  if (!this->entities_iterator_.completed() && 0 != strcmp(event_type, "state_detail_all"))
+  if (this->fd_.load() == 0 || this->close_requested_) {
     return;
-
-  if (source == nullptr)
-    return;
-  if (event_type == nullptr)
-    return;
-  if (message_generator == nullptr)
-    return;
-
-  if (0 != strcmp(event_type, "state_detail_all") && 0 != strcmp(event_type, "state")) {
-    ESP_LOGE(TAG, "Can't defer non-state event");
   }
-
-  process_buffer_();
-  process_deferred_queue_();
-
-  if (!event_buffer_.empty() || !deferred_queue_.empty()) {
-    // outgoing event buffer or deferred queue still not empty which means downstream tcp send buffer full, no point
-    // trying to send first
-    deq_push_back_with_dedup_(source, message_generator);
-  } else {
-    auto message = message_generator(web_server_, source);
-    if (!this->try_send_nodefer(message.c_str(), message.size(), "state")) {
-      deq_push_back_with_dedup_(source, message_generator);
+  if (!source || !event_type || !message_generator)
+    return;
+  // Bare states have no names. Wait for the full entity listing first.
+  if (strcmp(event_type, "state_detail_all") != 0) {
+    if (strcmp(event_type, "state") != 0) {
+      ESP_LOGE(TAG, "Can't defer non-state event");
+      return;
     }
+    if (!entities_iterator_.completed())
+      return;
   }
+
+  // Publishers only enqueue while busy. Retrying here would turn a burst of
+  // sensor changes into a burst of failed sends against the same full socket.
+  if (!event_buffer_.empty() || !deferred_queue_.empty()) {
+    deq_push_back_with_dedup_(source, message_generator);
+    return;
+  }
+  auto message = generate_state_json_(source, message_generator);
+  if (!try_send_nodefer(message.c_str(), message.size(), "state") && fd_.load() != 0 && !close_requested_)
+    deq_push_back_with_dedup_(source, message_generator);
 }
 #endif
 
@@ -1407,9 +1825,20 @@ esp_err_t AsyncWebServer::handle_multipart_upload_(httpd_req_t *r, const char *c
     return ESP_OK;
   }
 
+  struct UploadGuard {
+    AsyncWebHandler *handler;
+    AsyncWebServerRequest *request;
+    bool accepted = false;
+    ~UploadGuard() {
+      if (!accepted) handler->handleUploadAbort(request);
+    }
+  } upload{handler, &req};
+
   // Upload state
   std::string filename;
   size_t index = 0;
+  bool file_finished = false;
+  bool additional_file_data = false;
   // Create reader on heap to reduce stack usage
   auto reader = std::make_unique<MultipartReader>("--" + std::string(boundary_start, boundary_len));
 
@@ -1417,6 +1846,13 @@ esp_err_t AsyncWebServer::handle_multipart_upload_(httpd_req_t *r, const char *c
   reader->set_data_callback([&](const uint8_t *data, size_t len) {
     if (!reader->has_file() || !len)
       return;
+
+    // Browser OTA accepts one firmware file. Never concatenate a later file
+    // onto the first image or finalise an upload whose body is still invalid.
+    if (file_finished) {
+      additional_file_data = true;
+      return;
+    }
 
     if (filename.empty()) {
       filename = reader->get_current_part().filename;
@@ -1430,9 +1866,7 @@ esp_err_t AsyncWebServer::handle_multipart_upload_(httpd_req_t *r, const char *c
 
   reader->set_part_complete_callback([&]() {
     if (index > 0) {
-      handler->handleUpload(&req, filename, index, nullptr, 0, true);  // End
-      filename.clear();
-      index = 0;
+      file_finished = true;
     }
   });
 
@@ -1464,7 +1898,17 @@ esp_err_t AsyncWebServer::handle_multipart_upload_(httpd_req_t *r, const char *c
     }
   }
 
+  if (!reader->is_complete() || !file_finished || additional_file_data) {
+    ESP_LOGW(TAG, "Multipart upload must contain one complete, nonempty firmware file");
+    httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, nullptr);
+    return ESP_FAIL;
+  }
+
+  // Finalisation can commit the image and schedule a reboot. Do this only
+  // after the entire multipart body has been accepted, including its ending.
+  handler->handleUpload(&req, filename, index, nullptr, 0, true);
   handler->handleRequest(&req);
+  upload.accepted = true;
   return ESP_OK;
 }
 #endif  // USE_WEBSERVER_OTA

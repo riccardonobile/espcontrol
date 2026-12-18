@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lvgl_object_flags.h"
+
 // Shared lifecycle driver for Home Assistant sensors and the local-sensor
 // compatibility form. Numeric, text, icon, duration, and local ESPHome values
 // all use the same setup/binding path on the main grid and subpages.
@@ -43,29 +45,27 @@ inline bool sensor_driver_setup_visual(
     return true;
   }
 
-  lv_obj_clear_flag(slot.btn, LV_OBJ_FLAG_CLICKABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(slot.btn, false);
 
   if (sensor_driver_is_text(config, context)) {
     setup_toggle_visual(slot, config);
-    lv_obj_clear_flag(slot.icon_lbl, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(slot.sensor_container, LV_OBJ_FLAG_HIDDEN);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.icon_lbl, false);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.sensor_container, true);
     set_wrapped_button_label_text(slot.text_lbl, "--");
     return true;
   }
 
   if (!local && config.precision == "icon") {
-    lv_obj_clear_flag(slot.icon_lbl, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(slot.sensor_container, LV_OBJ_FLAG_HIDDEN);
-    const char *icon = (config.icon.empty() || config.icon == "Auto")
-      ? find_icon("Auto")
-      : find_icon(config.icon.c_str());
-    lv_label_set_display_text(slot.icon_lbl, icon);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.icon_lbl, false);
+    espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.sensor_container, true);
+    lv_label_set_display_text(slot.icon_lbl, find_icon("Minus"));
+    set_card_disabled_state(slot.btn, true);
     if (!config.label.empty()) lv_label_set_display_text(slot.text_lbl, config.label.c_str());
     return true;
   }
 
-  lv_obj_add_flag(slot.icon_lbl, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_clear_flag(slot.sensor_container, LV_OBJ_FLAG_HIDDEN);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.icon_lbl, true);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(slot.sensor_container, false);
   if (local) lv_label_set_display_text(slot.sensor_lbl, "--");
   if (config.precision == "time") lv_label_set_display_text(slot.unit_lbl, "");
   if (!config.unit.empty()) {
@@ -79,7 +79,7 @@ inline bool sensor_driver_setup_visual(
 inline bool sensor_driver_attach_interaction(
     BtnSlot &slot, const ParsedCfg &, const Context &context) {
   if (!sensor_driver_matches(context)) return false;
-  lv_obj_clear_flag(slot.btn, LV_OBJ_FLAG_CLICKABLE);
+  espcontrol::lvgl_flags::set<LV_OBJ_FLAG_CLICKABLE>(slot.btn, false);
   return true;
 }
 
@@ -111,10 +111,11 @@ inline bool sensor_driver_refresh_layout(
 }
 
 inline bool sensor_driver_cleanup(
-    BtnSlot &, const ParsedCfg &, const Context &context) {
-  // Duration-card allocations are owned by the existing grid allocation
-  // tracker. Local sensor callbacks and controls retain their established
-  // registry lifetime across dashboard rebuilds.
+    BtnSlot &slot, const ParsedCfg &, const Context &context) {
+  // This is called before every visual rebind, including a change to a
+  // different card family. Stop old local values reaching reused labels.
+  local_sensor_unregister_owner(slot.btn);
+  lv_obj_remove_event_cb(slot.btn, local_sensor_owner_deleted);
   return sensor_driver_matches(context);
 }
 
@@ -132,15 +133,10 @@ inline void sensor_driver_register_local_value(
     control.precision = atoi(config.precision.c_str());
   }
 
-  auto &registry = local_sensor_registry();
-  size_t write_index = 0;
-  for (size_t read_index = 0; read_index < registry.size(); read_index++) {
-    if (registry[read_index].owner == control.owner) continue;
-    if (write_index != read_index) registry[write_index] = registry[read_index];
-    write_index++;
-  }
-  registry.resize(write_index);
-  registry.push_back(control);
+  local_sensor_unregister_owner(control.owner);
+  local_sensor_registry().push_back(control);
+  lv_obj_remove_event_cb(control.owner, local_sensor_owner_deleted);
+  lv_obj_add_event_cb(control.owner, local_sensor_owner_deleted, LV_EVENT_DELETE, nullptr);
 
 #ifdef USE_SENSOR
   if (!is_text) {
@@ -153,13 +149,7 @@ inline void sensor_driver_register_local_value(
           local_sensor_apply_value(key, value);
         });
       }
-      if (!std::isnan(esp_sensor->state) && control.sensor_lbl) {
-        char buffer[32];
-        if (control.precision == 1) snprintf(buffer, sizeof(buffer), "%.1f", esp_sensor->state);
-        else if (control.precision == 2) snprintf(buffer, sizeof(buffer), "%.2f", esp_sensor->state);
-        else snprintf(buffer, sizeof(buffer), "%.0f", esp_sensor->state);
-        lv_label_set_display_text(control.sensor_lbl, buffer);
-      }
+      local_sensor_render_numeric(control.sensor_lbl, control.precision, esp_sensor->state);
       break;
     }
   }
@@ -193,18 +183,23 @@ inline bool sensor_driver_bind_data(
     if (!config.entity.empty()) sensor_driver_register_local_value(slot, config);
     return true;
   }
-  if (is_text_sensor_card(config)) {
-    if (!config.sensor.empty()) {
-      subscribe_sensor_text_card_value(
-        slot.text_lbl, config, slot.btn, sensor_active_color_enabled(config),
-        palette.on_val, true);
-    }
-    return true;
-  }
+  const bool text = is_text_sensor_card(config);
   if (!config.sensor.empty()) {
+    auto colors = sensor_color_rules(config.options);
+    const bool conditional = !colors.rules.empty();
+    const bool active = !conditional && sensor_active_color_enabled(config);
+    const bool independent = config.precision == "icon" || config.precision == "time" ||
+      (!colors.entity.empty() && colors.entity != config.sensor);
+    uint32_t background = palette.custom_background ? palette.surface_sensor_val : UINT32_MAX;
+    if (conditional && colors.fallback) {
+      const bool theme = *colors.fallback == UINT32_MAX;
+      background = theme ? UINT32_MAX : current_grid_correct_color(*colors.fallback);
+      apply_sensor_background(slot.btn,
+        theme ? current_grid_sensor_surface_color() : background, !theme);
+    }
+
     if (config.precision == "icon") {
-      subscribe_sensor_icon_state(
-        slot.btn, slot.icon_lbl, config, sensor_active_color_enabled(config));
+      subscribe_sensor_icon_state(slot.btn, slot.icon_lbl, config, active);
     } else if (config.precision == "time") {
       TimeSensorCtx *time = slot.config == nullptr
         ? grid_delete_with_owner(slot.btn, new TimeSensorCtx())
@@ -216,12 +211,21 @@ inline bool sensor_driver_bind_data(
         cfg_option_value(config.options, SENSOR_TIME_UNIT_OPTION),
         col_span > 1 ? 2 : 1);
     } else {
-      subscribe_sensor_value(
-        slot.sensor_lbl, config.sensor, parse_precision(config.precision),
-        slot.unit_lbl, config.unit, slot.btn,
-        sensor_active_color_enabled(config), palette.on_val, true);
+      auto displayed_rules = independent ? std::vector<SensorColorRule>() : std::move(colors.rules);
+      if (text) {
+        subscribe_sensor_text_card_value(slot.text_lbl, config, slot.btn, active,
+          palette.on_val, true, background, std::move(displayed_rules));
+      } else {
+        subscribe_sensor_value(slot.sensor_lbl, config.sensor, parse_precision(config.precision),
+          slot.unit_lbl, config.unit, slot.btn, active, palette.on_val, true, background,
+          std::move(displayed_rules));
+      }
     }
-    if (config.label.empty()) subscribe_friendly_name(slot.text_lbl, config.sensor);
+    if (independent && conditional) {
+      if (colors.entity.empty()) colors.entity = config.sensor;
+      subscribe_sensor_color_rules(slot.btn, std::move(colors), background);
+    }
+    if (!text && config.label.empty()) subscribe_friendly_name(slot.text_lbl, config.sensor);
   }
   return true;
 }

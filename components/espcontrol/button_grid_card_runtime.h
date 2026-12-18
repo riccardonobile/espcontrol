@@ -33,6 +33,7 @@ inline Family family_for_runtime_type(espcontrol::card_runtime::CardTypeId type)
     case Type::ALARM: return Family::ALARM;
     case Type::ALARM_ACTION: return Family::ALARM_ACTION;
     case Type::TIMER: return Family::TIMER;
+    case Type::FLIGHTS: return Family::FLIGHTS;
     case Type::CALENDAR:
     case Type::CLOCK:
     case Type::TIMEZONE: return Family::DATE_TIME;
@@ -53,6 +54,7 @@ inline Family family_for_runtime_type(espcontrol::card_runtime::CardTypeId type)
     case Type::IMAGE: return Family::IMAGE;
     case Type::WIFI_QR:
     case Type::WIFI_QR_CARD: return Family::WIFI_QR;
+    case Type::GPIO_RELAY:
     case Type::INTERNAL: return Family::INTERNAL;
     case Type::LIGHT_CONTROL: return Family::LIGHT_CONTROL;
     case Type::LIGHT_TEMPERATURE: return Family::LIGHT_TEMPERATURE;
@@ -61,7 +63,9 @@ inline Family family_for_runtime_type(espcontrol::card_runtime::CardTypeId type)
     case Type::OPTION_SELECT: return Family::OPTION_SELECT;
     case Type::PUSH: return Family::PUSH;
     case Type::SCREEN_LOCK: return Family::SCREEN_LOCK;
+    case Type::SCREENSAVER: return Family::SCREENSAVER;
     case Type::SENSOR: return Family::SENSOR;
+    case Type::POWER: return Family::POWER;
     case Type::SLIDER:
     case Type::LIGHT_BRIGHTNESS: return Family::SLIDER;
     case Type::SUBPAGE: return Family::SUBPAGE;
@@ -186,6 +190,7 @@ inline bool card_runtime_main_click_opens_modal(
     case Driver::MEDIA_VOLUME:
     case Driver::MEDIA_COVER_ART:
     case Driver::OPTION_SELECT:
+    case Driver::POWER:
       return true;
     case Driver::FAN:
       return context.runtime.type == Type::FAN_PRESET;
@@ -262,6 +267,14 @@ constexpr const char *card_runtime_option_name_time_unit() {
   return CARD_CONTRACT_OPTION_NAME_TIME_UNIT;
 }
 
+constexpr const char *card_runtime_option_name_threshold_colors() {
+  return CARD_CONTRACT_OPTION_NAME_THRESHOLD_COLORS;
+}
+
+constexpr const char *card_runtime_option_name_color_rules() {
+  return CARD_CONTRACT_OPTION_NAME_COLOR_RULES;
+}
+
 constexpr const char *card_runtime_option_name_state_low_label() {
   return CARD_CONTRACT_OPTION_NAME_STATE_LOW_LABEL;
 }
@@ -326,6 +339,14 @@ constexpr const char *card_runtime_option_name_volume_max() {
   return CARD_CONTRACT_OPTION_NAME_VOLUME_MAX;
 }
 
+constexpr const char *card_runtime_option_name_media_tabs() {
+  return CARD_CONTRACT_OPTION_NAME_MEDIA_TABS;
+}
+
+constexpr const char *card_runtime_option_name_power_entity() {
+  return CARD_CONTRACT_OPTION_NAME_POWER_ENTITY;
+}
+
 constexpr const char *card_runtime_option_name_speaker_group_entity() {
   return CARD_CONTRACT_OPTION_NAME_SPEAKER_GROUP_ENTITY;
 }
@@ -340,6 +361,9 @@ constexpr const char *card_runtime_option_name_playlist_content_type() {
 
 constexpr const char *card_runtime_option_name_playlist_player_source() {
   return CARD_CONTRACT_OPTION_NAME_PLAYLIST_PLAYER_SOURCE;
+}
+constexpr const char *card_runtime_option_name_playlist_player_label() {
+  return CARD_CONTRACT_OPTION_NAME_PLAYLIST_PLAYER_LABEL;
 }
 
 inline bool card_runtime_large_numbers_supported(const std::string &type,
@@ -527,6 +551,14 @@ inline const char *card_runtime_image_modal_mode_default() {
 
 inline bool card_runtime_light_control_tab_valid(const std::string &tab) {
   return card_contract_light_control_tab_valid(tab);
+}
+
+inline const char *card_runtime_supporting_information_default(std::string_view type) {
+  if (type == "light_control") return CARD_CONTRACT_LIGHT_CONTROL_SUPPORTING_INFORMATION_DEFAULT;
+  if (type == "fan_control") return CARD_CONTRACT_FAN_CONTROL_SUPPORTING_INFORMATION_DEFAULT;
+  if (type == "timer") return CARD_CONTRACT_TIMER_SUPPORTING_INFORMATION_DEFAULT;
+  if (type == "media") return CARD_CONTRACT_MEDIA_SUPPORTING_INFORMATION_DEFAULT;
+  return "";
 }
 
 inline const char *card_runtime_light_control_tabs_default() {

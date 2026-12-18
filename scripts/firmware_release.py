@@ -17,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urljoin
@@ -642,11 +643,15 @@ def publish_draft_release(
     assert_draft_release(uploaded, version)
     assert_remote_assets(uploaded, files)
 
-    gh_runner([
+    publish_args = [
         "release", "edit", version,
         "--notes-file", str(notes_file),
         "--draft=false", "--repo", repo,
-    ])
+    ]
+    if version.startswith("v0.0.0-nightly."):
+        release_date = datetime.now(timezone.utc).date().isoformat()
+        publish_args.extend(["--prerelease", "--latest=false", "--title", f"Nightly {release_date} ({version})"])
+    gh_runner(publish_args)
     published = load_release_from_github(repo, version, gh_runner)
     if published.get("draft") is not False:
         raise FirmwareReleaseError(f"Release {version} was not published after asset verification")
@@ -736,6 +741,8 @@ def cmd_manifest(args: argparse.Namespace) -> None:
         "name": "Espcontrol",
         "version": args.version,
         "home_assistant_domain": "esphome",
+        # WiFi is configured through the device hotspot, not over USB.
+        "new_install_improv_wait_time": 0,
         "builds": [
             {
                 "chipFamily": args.chip,
@@ -765,6 +772,7 @@ def cmd_recovery_manifest(args: argparse.Namespace) -> None:
         "version": args.version,
         "home_assistant_domain": "esphome",
         "new_install_prompt_erase": True,
+        "new_install_improv_wait_time": 0,
         "builds": [
             {
                 "chipFamily": "ESP32-P4",

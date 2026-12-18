@@ -4,6 +4,8 @@
 // Test-only shadow code: production normalization does not call this module.
 // =============================================================================
 import type { CardConfig, CardNormalizationSpec, MigrationActionSpec, NormalizationCondition } from "../contracts/types";
+import { normalizeMediaControlTabs } from "../model/media_control_tabs";
+import { normalizeCardColorRulesOption, normalizeSensorColorOptions } from "../model/sensor_threshold_colors";
 
 export const SAVED_CONFIG_SHADOW_PILOT_POLICIES: Readonly<Record<string, CardNormalizationSpec>> = {
   "action": {
@@ -45,6 +47,7 @@ export const SAVED_CONFIG_SHADOW_PILOT_POLICIES: Readonly<Record<string, CardNor
     },
     "unknownOptions": "drop",
     "canonicalOptionOrder": [
+      "supporting_information",
       "state_entity",
       "state_unit",
       "state_precision",
@@ -53,7 +56,8 @@ export const SAVED_CONFIG_SHADOW_PILOT_POLICIES: Readonly<Record<string, CardNor
       "confirm_on",
       "confirm_message",
       "confirm_yes",
-      "confirm_no"
+      "confirm_no",
+      "color_rules"
     ],
     "optionHook": "normalize_action_options",
     "migrationActions": [
@@ -101,9 +105,12 @@ export const SAVED_CONFIG_SHADOW_PILOT_POLICIES: Readonly<Record<string, CardNor
     },
     "unknownOptions": "drop",
     "canonicalOptionOrder": [
+      "supporting_information",
       "large_numbers",
       "time_unit",
       "active_color",
+      "threshold_colors",
+      "color_rules",
       "state_labels",
       "state_input",
       "state_output",
@@ -156,15 +163,19 @@ export const SAVED_CONFIG_SHADOW_PILOT_POLICIES: Readonly<Record<string, CardNor
     },
     "unknownOptions": "drop",
     "canonicalOptionOrder": [
+      "supporting_information",
       "label_display",
       "number_display",
       "cover_art_details",
       "cover_art_secondary_entity",
       "speaker_group_entity",
+      "power_entity",
+      "media_tabs",
       "volume_max",
       "playlist_content_id",
       "playlist_content_type",
       "playlist_player_source",
+      "playlist_player_label",
       "large_numbers"
     ],
     "optionHook": "normalize_media_options"
@@ -219,7 +230,10 @@ export const SAVED_CONFIG_SHADOW_PILOT_POLICIES: Readonly<Record<string, CardNor
       }
     },
     "unknownOptions": "drop",
-    "canonicalOptionOrder": [],
+    "canonicalOptionOrder": [
+      "supporting_information",
+      "battery_entity"
+    ],
     "migrationActions": [
       "legacy_vacuum_start",
       "legacy_vacuum_dock"
@@ -374,6 +388,8 @@ export function normalizeSavedConfigSensorShadow(input: Partial<CardConfig>): Ca
     else if (optionPresent(source, "large_numbers")) out.push("large_numbers");
   }
   if (config.precision !== "time" && optionPresent(source, "active_color")) out.push("active_color");
+  const colorOptions = normalizeSensorColorOptions(source, config.precision, "");
+  if (colorOptions) out.push(colorOptions);
   if (config.precision === "text" && optionPresent(source, "state_labels")) {
     out.push("state_labels");
     let stateInput = optionValue(source, "state_input"); let stateOutput = optionValue(source, "state_output");
@@ -421,7 +437,7 @@ export function normalizeSavedConfigActionShadow(input: Partial<CardConfig>): Ca
       for (const [name, defaultValue] of values) { const value = optionValue(source, name).trim(); if (value && value !== defaultValue) out.push(name + "=" + encodeOptionValue(value)); }
     }
   }
-  config.options = out.join(","); return config;
+  config.options = normalizeCardColorRulesOption(source, out.join(",")); return config;
 }
 
 function normalizedMediaVolume(value: string): string {
@@ -442,9 +458,13 @@ export function normalizeSavedConfigMediaShadow(input: Partial<CardConfig>): Car
   else if (MEDIA_STATE_DISPLAY_MODES.indexOf(config.sensor as typeof MEDIA_STATE_DISPLAY_MODES[number]) < 0 || config.precision !== "state") config.precision = "";
   const out: string[] = []; const maxVolume = normalizedMediaVolume(optionValue(source, "volume_max"));
   if (config.sensor === "control_modal") {
+    const powerEntity = optionValue(source, "power_entity").trim(); if (powerEntity) out.push("power_entity=" + encodeOptionValue(powerEntity));
+    const tabs = normalizeMediaControlTabs(optionValue(source, "media_tabs"), !!powerEntity).join("|"); if (tabs !== normalizeMediaControlTabs("", !!powerEntity).join("|")) out.push("media_tabs=" + encodeOptionValue(tabs));
+    const speakerGroupEntity = optionValue(source, "speaker_group_entity").trim(); if (speakerGroupEntity) out.push("speaker_group_entity=" + encodeOptionValue(speakerGroupEntity));
     if (optionValue(source, "label_display").trim() === "label") out.push("label_display=label"); if (optionValue(source, "number_display").trim() === "volume") out.push("number_display=volume"); if (maxVolume !== MEDIA_VOLUME_DEFAULT) out.push("volume_max=" + maxVolume);
   } else if (config.sensor === "cover_art") {
     if (optionPresent(source, "cover_art_details")) out.push("cover_art_details"); const secondaryEntity = optionValue(source, "cover_art_secondary_entity").trim(); if (secondaryEntity) out.push("cover_art_secondary_entity=" + encodeOptionValue(secondaryEntity)); const speakerGroupEntity = optionValue(source, "speaker_group_entity").trim(); if (speakerGroupEntity) out.push("speaker_group_entity=" + encodeOptionValue(speakerGroupEntity)); if (maxVolume !== MEDIA_VOLUME_DEFAULT) out.push("volume_max=" + maxVolume);
+    const powerEntity = optionValue(source, "power_entity").trim(); if (powerEntity) out.push("power_entity=" + encodeOptionValue(powerEntity)); const tabs = normalizeMediaControlTabs(optionValue(source, "media_tabs"), !!powerEntity).join("|"); if (tabs !== normalizeMediaControlTabs("", !!powerEntity).join("|")) out.push("media_tabs=" + encodeOptionValue(tabs));
   } else if (config.sensor === "playlist") {
     for (const [name, defaultValue] of [["playlist_content_id", ""], ["playlist_content_type", "playlist"], ["playlist_player_source", ""]] as const) { const value = optionValue(source, name).trim() || defaultValue; if (value && value !== defaultValue) out.push(name + "=" + encodeOptionValue(value)); }
   } else if (config.sensor === "volume" || config.sensor === "position") {

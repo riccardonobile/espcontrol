@@ -5,6 +5,7 @@
     "media_player"
   ],
   "options": [
+    {"name": "supporting_information", "label": "Supporting Information", "kind": "choice", "values": ["off", "state", "group", "source", "player", "media_type", "track_title"], "defaultValue": "state", "omitDefault": true},
     {
       "name": "media_mode",
       "label": "Type",
@@ -142,6 +143,48 @@
       ]
     },
     {
+      "name": "power_entity",
+      "label": "Power Entity",
+      "kind": "text",
+      "omitDefault": true,
+      "applicability": [
+        {
+          "source": "field",
+          "name": "sensor",
+          "operator": "in",
+          "value": [
+            "control_modal",
+            "cover_art"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "media_tabs",
+      "label": "Modal Tabs",
+      "kind": "text",
+      "values": [
+        "controls",
+        "progress",
+        "volume",
+        "speakers",
+        "power"
+      ],
+      "defaultValue": "controls|progress|volume|speakers",
+      "omitDefault": true,
+      "applicability": [
+        {
+          "source": "field",
+          "name": "sensor",
+          "operator": "in",
+          "value": [
+            "control_modal",
+            "cover_art"
+          ]
+        }
+      ]
+    },
+    {
       "name": "label_display",
       "label": "Label Display",
       "kind": "choice",
@@ -225,6 +268,20 @@
       ]
     },
     {
+      "name": "playlist_player_label",
+      "label": "Destination Player Name",
+      "kind": "text",
+      "omitDefault": true,
+      "applicability": [
+        {
+          "source": "field",
+          "name": "sensor",
+          "operator": "equals",
+          "value": "playlist"
+        }
+      ]
+    },
+    {
       "name": "large_numbers",
       "label": "Large Media Numbers",
       "kind": "flag",
@@ -280,15 +337,19 @@
     },
     "unknownOptions": "drop",
     "canonicalOptionOrder": [
+      "supporting_information",
       "label_display",
       "number_display",
       "cover_art_details",
       "cover_art_secondary_entity",
       "speaker_group_entity",
+      "power_entity",
+      "media_tabs",
       "volume_max",
       "playlist_content_id",
       "playlist_content_type",
       "playlist_player_source",
+      "playlist_player_label",
       "large_numbers"
     ],
     "optionHook": "normalize_media_options"

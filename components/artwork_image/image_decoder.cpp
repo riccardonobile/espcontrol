@@ -4,6 +4,9 @@
 
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#ifdef USE_ESP32
+#include <esp_heap_caps.h>
+#endif
 
 namespace esphome {
 namespace artwork_image {
@@ -22,13 +25,18 @@ void ImageDecoder::release_filtered_resize() {
 }
 
 bool ImageDecoder::prepare_filtered_resize(int width, int height) {
-  this->release_filtered_resize();
   const int content_width = this->image_->decode_content_width_;
   const int content_height = this->image_->decode_content_height_;
   const int start_x = std::max(0, this->x_offset_);
   const int end_x = std::min(this->image_->decode_buffer_width_, this->x_offset_ + content_width);
-  this->resample_workspace_size_ = ScanlineResampler::workspace_size(end_x - start_x);
-  this->resample_workspace_ = this->resample_allocator_.allocate(this->resample_workspace_size_);
+  const size_t needed = ScanlineResampler::workspace_size(end_x - start_x);
+  if (!this->resample_workspace_ || this->resample_workspace_size_ < needed) {
+    this->release_filtered_resize();
+    this->resample_workspace_size_ = needed;
+    if (needed) this->resample_workspace_ = this->resample_allocator_.allocate(needed);
+  }
+  if (this->resample_workspace_size_ && !this->resample_workspace_)
+    this->image_->transfer_failure_ = TransferFailure::RESOURCE;
   if (!this->resampler_.configure(width, height, content_width, content_height,
                                  this->image_->decode_buffer_width_, this->image_->decode_buffer_height_,
                                  this->x_offset_, this->y_offset_, this->resample_workspace_,
@@ -49,6 +57,39 @@ void ImageDecoder::draw_filtered_rgb888_row(int y, const uint8_t *data) {
       })) this->failed_ = true;
 }
 
+// Keep the pixel loop optimised even when the firmware favours code size.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+ScanlineResampler::RowResult ImageDecoder::draw_fast_filtered_rgb565_row(int y, const uint16_t *data,
+                                                                      size_t output_rows) {
+  const bool opaque_rgb565 = this->image_->get_bpp() == 16 && !this->image_->has_transparency();
+  const bool big_endian = this->image_->is_big_endian();
+  const int target_width = this->image_->decode_buffer_width_;
+  auto *target = this->image_->decode_buffer_;
+  if (!target) { this->failed_ = true; return ScanlineResampler::RowResult::ERROR; }
+  const auto result = this->resampler_.push_row_fast_bounded(y, [data](int x) {
+        const auto pixel = data[x];
+        const uint8_t r = (pixel >> 11) & 31, g = (pixel >> 5) & 63, b = pixel & 31;
+        return ResampleColor{static_cast<uint8_t>((r << 3) | (r >> 2)),
+                             static_cast<uint8_t>((g << 2) | (g >> 4)),
+                             static_cast<uint8_t>((b << 3) | (b >> 2))};
+      }, [this, opaque_rgb565, big_endian, target_width, target](int x, int y, ResampleColor color) {
+        // The resampler clips every output coordinate. Opaque RGB565 needs
+        // neither colour-key mapping nor the general per-pixel type dispatch.
+        if (opaque_rgb565) {
+          const uint16_t pixel = ((color.r & 0xf8) << 8) | ((color.g & 0xfc) << 3) | (color.b >> 3);
+          const size_t pos = (static_cast<size_t>(y) * target_width + x) * 2;
+          target[pos] = big_endian ? pixel >> 8 : pixel;
+          target[pos + 1] = big_endian ? pixel : pixel >> 8;
+        } else {
+          this->image_->draw_pixel_(x, y, Color(color.r, color.g, color.b, 0xFF));
+        }
+      }, output_rows);
+  if (result == ScanlineResampler::RowResult::ERROR) this->failed_ = true;
+  return result;
+}
+
 bool ImageDecoder::set_size(int width, int height) {
   bool success = this->image_->resize_(width, height) > 0;
   if (!success) {
@@ -59,11 +100,17 @@ bool ImageDecoder::set_size(int width, int height) {
                                                               : this->image_->decode_buffer_width_;
   int content_height = this->image_->decode_content_height_ > 0 ? this->image_->decode_content_height_
                                                                 : this->image_->decode_buffer_height_;
+  const double next_x_scale = static_cast<double>(content_width) / width;
+  const double next_y_scale = static_cast<double>(content_height) / height;
+  const bool geometry_changed = width != this->logged_source_width_ || height != this->logged_source_height_ ||
+      next_x_scale != this->x_scale_ || next_y_scale != this->y_scale_ ||
+      this->x_offset_ != this->image_->decode_offset_x_ || this->y_offset_ != this->image_->decode_offset_y_;
+  this->logged_source_width_ = width; this->logged_source_height_ = height;
   this->x_offset_ = this->image_->decode_offset_x_;
   this->y_offset_ = this->image_->decode_offset_y_;
   this->x_scale_ = static_cast<double>(content_width) / width;
   this->y_scale_ = static_cast<double>(content_height) / height;
-  ESP_LOGI(TAG, "Decoder geometry: source=%dx%d content=%dx%d offset=%d,%d scale=%.4f,%.4f",
+  if (geometry_changed) ESP_LOGI(TAG, "Decoder geometry: source=%dx%d content=%dx%d offset=%d,%d scale=%.4f,%.4f",
            width, height, content_width, content_height, this->x_offset_, this->y_offset_, this->x_scale_,
            this->y_scale_);
   return success;
@@ -115,6 +162,15 @@ void ImageDecoder::draw_rgb565_block(int x, int y, int w, int h, const uint8_t *
       this->y_offset_, this->x_scale_, this->y_scale_, x, y, w, h, data);
 }
 
+// The P4 hardware JPEG decoder produces a full RGB565 frame when the PPA
+// does not scale it. Keep the wide filter selectable for benchmark controls.
+#if defined(USE_ESP_IDF) && defined(CONFIG_IDF_TARGET_ESP32P4) && !defined(ESPCONTROL_RGB565_WIDE_RESIZE)
+#define ESPCONTROL_FAST_RGB565_RESIZE 1
+#endif
+
+#if defined(ESPCONTROL_FAST_RGB565_RESIZE) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
 void ImageDecoder::draw_rgb565_frame(int width, int height, size_t stride_bytes,
                                      const uint8_t *data) {
   if (this->failed_ || !data || width <= 0 || height <= 0 ||
@@ -151,16 +207,25 @@ void ImageDecoder::draw_rgb565_frame(int width, int height, size_t stride_bytes,
   const bool big_endian = this->image_->is_big_endian();
   for (int y = 0; y < height; y++) {
     const uint8_t *row = data + static_cast<size_t>(y) * stride_bytes;
-    if (!this->resampler_.push_row(y, [row, big_endian](int x) {
-          const uint16_t pixel = big_endian ? (row[x * 2] << 8) | row[x * 2 + 1]
-                                            : row[x * 2] | (row[x * 2 + 1] << 8);
-          const uint8_t r = (pixel >> 11) & 31, g = (pixel >> 5) & 63, b = pixel & 31;
-          return ResampleColor{static_cast<uint8_t>((r << 3) | (r >> 2)),
-                               static_cast<uint8_t>((g << 2) | (g >> 4)),
-                               static_cast<uint8_t>((b << 3) | (b >> 2))};
-        }, [this](int x, int y, ResampleColor color) {
-          this->image_->draw_pixel_(x, y, Color(color.r, color.g, color.b, 0xFF));
-        })) {
+    const auto read_pixel = [row, big_endian](int x) {
+      const uint16_t pixel = big_endian ? (row[x * 2] << 8) | row[x * 2 + 1]
+                                        : row[x * 2] | (row[x * 2 + 1] << 8);
+      const uint8_t r = (pixel >> 11) & 31, g = (pixel >> 5) & 63, b = pixel & 31;
+      return ResampleColor{static_cast<uint8_t>((r << 3) | (r >> 2)),
+                           static_cast<uint8_t>((g << 2) | (g >> 4)),
+                           static_cast<uint8_t>((b << 3) | (b >> 2))};
+    };
+    const auto emit = [this](int x, int y, ResampleColor color) {
+      this->image_->draw_pixel_(x, y, Color(color.r, color.g, color.b, 0xFF));
+    };
+#ifdef ESPCONTROL_FAST_RGB565_RESIZE
+    // The existing fast filter uses bounded 32-bit arithmetic and keeps the
+    // wide path for dimensions beyond its exact range.
+    const bool completed = this->resampler_.push_row_fast(y, read_pixel, emit);
+#else
+    const bool completed = this->resampler_.push_row(y, read_pixel, emit);
+#endif
+    if (!completed) {
       this->failed_ = true;
       break;
     }
@@ -259,6 +324,27 @@ bool DownloadBuffer::adopt(uint8_t *buffer, size_t size) {
   }
   this->size_ = size;
   this->unread_ = size;
+  return true;
+}
+
+bool DownloadBuffer::compact(size_t size) {
+  if (!this->buffer_ || size == 0 || size > this->size_) return false;
+  if (size == this->size_) return true;
+#ifdef USE_ESP32
+  // Shrinking a PSRAM block avoids a second full-file allocation at peak use.
+  auto *compact = static_cast<uint8_t *>(heap_caps_realloc(
+      this->buffer_, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#else
+  auto *compact = this->allocator_.allocate(size);
+  if (compact) {
+    memcpy(compact, this->buffer_, size);
+    this->allocator_.deallocate(this->buffer_, this->size_);
+  }
+#endif
+  if (!compact) return false;
+  this->buffer_ = compact;
+  this->size_ = size;
+  this->unread_ = std::min(this->unread_, size);
   return true;
 }
 

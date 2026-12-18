@@ -319,7 +319,7 @@ for (const [slug, device] of Object.entries(manifest.devices || {})) {
   if (((device.web || {}).disabledCardTypes || []).includes("weather_forecast")) {
     assert.deepStrictEqual(
       Array.from(generatedHooks.weatherModeOptionValues()),
-      [""],
+      ["", "wind", "rainfall", "pressure", "humidity", "visibility", "temperature"],
       `${slug}: generated web UI must hide weather forecast modes when forecast cards are disabled`
     );
     assert.strictEqual(
@@ -332,6 +332,18 @@ for (const [slug, device] of Object.entries(manifest.devices || {})) {
       false,
       `${slug}: generated web UI must not preview disabled weather forecast modes`
     );
+  } else {
+    assert.deepStrictEqual(
+      Array.from(generatedHooks.weatherModeOptionValues()),
+      ["", "today", "tomorrow", "daily", "wind", "rainfall", "pressure", "humidity", "visibility", "temperature"],
+      `${slug}: generated web UI must offer current conditions and all forecast modes`
+    );
+    for (const day of ["today", "tomorrow", "daily"]) {
+      assert.strictEqual(generatedHooks.normalizeWeatherCardMode(day), day,
+        `${slug}: generated web UI must preserve the ${day} forecast setting`);
+      assert.strictEqual(generatedHooks.weatherCardIsForecastMode({ precision: day }), true,
+        `${slug}: generated web UI must preview the ${day} forecast`);
+    }
   }
   if (device.capabilities.imageSlots === 0) {
     assert(
@@ -501,7 +513,7 @@ assert(
   "standard card icons stay in the top-left corner at every size",
 );
 assert(
-  cardStylesSource.includes("font-size:var(--btn-icon);line-height:1;color:var(--preview-text-primary);z-index:1}"),
+  cardStylesSource.includes("font-size:var(--btn-icon);line-height:1;color:var(--card-text-color,var(--preview-text-primary));z-index:1}"),
   "standard card icons stay above slider preview fills",
 );
 assert(
@@ -680,7 +692,7 @@ const climateIconPreview = hooks.buttonTypePreviewFor("climate", {
   temperatureUnit: "\u00b0C",
 });
 assert(climateIconPreview.iconHtml.includes("mdi-thermostat"), "climate icon mode preview uses the selected icon");
-assert.strictEqual(climateIconPreview.buttonClass, undefined, "climate icon mode uses a standard card wrapper");
+assert.strictEqual(climateIconPreview.buttonClass, "sp-climate-icon-card", "climate icon layout reserves space above the title");
 assert(!climateIconPreview.iconHtml.includes("sp-climate-card-icon"), "climate icon mode uses standard card icon layout");
 assert(!climateIconPreview.iconHtml.includes("\u00b0C"), "climate icon mode preview does not show a large temperature");
 
@@ -858,20 +870,31 @@ const weatherCurrentPreview = hooks.buttonTypePreviewFor("weather", {
 assert(weatherCurrentPreview.iconHtml.includes("mdi-weather-cloudy"), "weather current preview uses the current-condition icon");
 assert(!weatherCurrentPreview.labelHtml.includes("sp-type-badge"), "weather current preview omits the card-type badge");
 
-const weatherForecastPreview = hooks.buttonTypePreviewFor("weather", {
-  entity: "weather.forecast_home",
-  label: "Garden",
-  type: "weather",
-  precision: "today",
-  options: "",
-}, {
-  cardSize: 4,
-  temperatureUnit: "\u00b0F",
+const weatherDailyPreview = hooks.buttonTypePreviewFor("weather", {
+  entity: "weather.home", type: "weather", precision: "daily", label: "Garden",
 });
-assert(weatherForecastPreview.iconHtml.includes("sp-forecast-value"), "weather forecast preview uses forecast value styling");
-assert(weatherForecastPreview.iconHtml.includes("sp-sensor-preview-large"), "weather forecast preview supports large numbers");
-assert(weatherForecastPreview.iconHtml.includes("\u00b0F"), "weather forecast preview uses the selected temperature unit");
-assert(weatherForecastPreview.labelHtml.includes("Garden"), "weather forecast preview uses the custom label");
+assert.strictEqual(weatherDailyPreview.buttonClass, "sp-weather-daily-card");
+assert.strictEqual((weatherDailyPreview.iconHtml.match(/class="sp-weather-day"/g) || []).length, 8,
+  "daily preview exposes eight sample days for width/height reflow");
+assert.strictEqual(weatherDailyPreview.labelHtml, "", "daily preview omits the separate label row");
+assert(weatherDailyPreview.iconHtml.indexOf("mdi-weather-rainy") < weatherDailyPreview.iconHtml.indexOf("Today"),
+  "daily preview places the condition icon above the weekday");
+assert(weatherDailyPreview.iconHtml.includes("18\u00B0") && !weatherDailyPreview.iconHtml.includes("\u00B0C"),
+  "daily preview displays a degree symbol without a unit letter");
+assert(!weatherDailyPreview.iconHtml.includes("16.9"), "daily preview omits the low/night temperature");
+
+for (const [mode, label, icon] of [["today", "Today", "rainy"], ["tomorrow", "Tomorrow", "sunny"]]) {
+  const preview = hooks.buttonTypePreviewFor("weather", {
+    entity: "weather.home", label: "Old label", type: "weather", precision: mode, options: "large_numbers",
+  }, {cardSize: 4, temperatureUnit: "°F"});
+  assert.strictEqual(preview.buttonClass, "sp-weather-daily-card");
+  assert.strictEqual((preview.iconHtml.match(/class="sp-weather-day"/g) || []).length, 1,
+    `${mode} forecast always previews one day`);
+  assert(preview.iconHtml.includes(label) && preview.iconHtml.includes(`mdi-weather-${icon}`));
+  assert(preview.iconHtml.indexOf(`mdi-weather-${icon}`) < preview.iconHtml.indexOf(label));
+  assert(preview.iconHtml.includes("°") && !preview.iconHtml.includes("°F") && !preview.iconHtml.includes("/10"));
+  assert.strictEqual(preview.labelHtml, "", "single-day forecasts omit the separate label row");
+}
 
 const imagePreview = hooks.buttonTypePreviewFor("image", {
   entity: "camera.seaside",
@@ -1041,7 +1064,10 @@ const actionOptionPreview = hooks.buttonTypePreviewFor("action", {
   sensor: "input_select.select_option",
   type: "action",
 });
-assert(actionOptionPreview.iconHtml.includes("Option"), "action option-select preview uses option text");
+assert(actionOptionPreview.iconHtml.includes("mdi-check"), "option select preview uses its icon");
+assert(actionOptionPreview.labelHtml.includes('>Preset</span>') &&
+  actionOptionPreview.labelHtml.includes('sp-card-sublabel-line">Guest</span>'),
+  "option select keeps the card name above the selected value");
 assert(!actionOptionPreview.labelHtml.includes("sp-type-badge"), "action option-select preview omits the card-type badge");
 
 const localActionPreview = hooks.buttonTypePreviewFor("action", {
@@ -1080,6 +1106,26 @@ const fanControlPreview = hooks.buttonTypePreviewFor("fan_control", {
 });
 assert(!fanControlPreview.iconHtml.includes("sp-slider-preview"), "fan control preview is not an inline slider");
 assert(!fanControlPreview.labelHtml.includes("sp-type-badge"), "fan control preview omits the card-type badge");
+for (const [type, sensor, mode, detail] of [
+  ["light_control", "", "brightness", "65%"],
+  ["light_control", "", "temperature", "2700 K"],
+  ["fan_control", "", "speed", "80%"],
+  ["fan_control", "", "preset", "Sleep"],
+  ["timer", "", "status", "Idle"],
+  ["media", "control_modal", "state", "Playing"],
+]) {
+  const card = { type, sensor, label: "Room Name", options: "supporting_information=" + mode };
+  const preview = hooks.buttonTypePreviewFor(type, card);
+  assert(preview.labelHtml.includes("Room Name") && preview.labelHtml.includes(detail),
+    type + "/" + mode + " shows the name and supporting information");
+  const defaultPreview = hooks.buttonTypePreviewFor(type, { ...card, options: "" });
+  const defaultDetail = { light_control: "65%", fan_control: "80%", timer: "Idle", media: "Playing" }[type];
+  assert(defaultPreview.labelHtml.includes("Room Name") && defaultPreview.labelHtml.includes(defaultDetail),
+    type + " shows the default supporting information");
+  const off = hooks.buttonTypePreviewFor(type, { ...card, options: "supporting_information=off" });
+  assert(!off.labelHtml.includes("sp-card-sublabel"), type + " respects explicit Off");
+}
+
 
 const fanSwitchPreview = hooks.buttonTypePreviewFor("fan_switch", {
   entity: "fan.bedroom",
@@ -1160,28 +1206,39 @@ const lightTemperaturePreview = hooks.buttonTypePreviewFor("light_temperature", 
 assert(lightTemperaturePreview.iconHtml.includes("sp-slider-preview"), "light temperature preview uses the slider track");
 assert(!lightTemperaturePreview.labelHtml.includes("sp-type-badge"), "light temperature preview omits the card-type badge");
 
-const coverSliderPreview = hooks.buttonTypePreviewFor("cover", {
+const coverSliderButton = {
   entity: "cover.office_blind",
   label: "Office Blind",
   icon: "Blinds",
   icon_on: "Blinds Open",
   sensor: "tilt",
   type: "cover",
-});
+};
+const coverSliderPreview = hooks.buttonTypePreviewFor("cover", coverSliderButton);
 assert(coverSliderPreview.iconHtml.includes("sp-slider-preview"), "cover slider preview uses the slider track");
 assert(!coverSliderPreview.labelHtml.includes("sp-type-badge"), "cover slider preview omits the card-type badge");
+assert(coverSliderPreview.labelHtml.includes("25% tilt"), "cover tilt preview shows supporting text");
+const coverPositionButton = { ...coverSliderButton, sensor: "" };
+assert(hooks.buttonTypePreviewFor("cover", coverPositionButton).labelHtml.includes("40% open"),
+  "cover position preview shows supporting text");
+assert(!hooks.buttonTypePreviewFor("cover", { ...coverPositionButton, options: "label_display=off" })
+  .labelHtml.includes("sp-card-sublabel"), "cover position preview respects Supporting Information Off");
 
-const coverModalPreview = hooks.buttonTypePreviewFor("cover", {
+const coverModalButton = {
   entity: "cover.office_blind",
   label: "Office Blind",
   icon: "Blinds",
   icon_on: "Blinds Open",
   sensor: "modal",
   type: "cover",
-});
+};
+const coverModalPreview = hooks.buttonTypePreviewFor("cover", coverModalButton);
 assert(coverModalPreview.iconHtml.includes("sp-slider-preview"), "cover modal preview shows read-only position track");
 assert(coverModalPreview.iconHtml.includes("mdi-blinds"), "cover modal preview uses the cover icon");
 assert(!coverModalPreview.labelHtml.includes("sp-type-badge"), "cover modal preview omits the card-type badge");
+assert(coverModalPreview.labelHtml.includes("40% open"), "cover modal preview shows supporting position text");
+assert(!hooks.buttonTypePreviewFor("cover", { ...coverModalButton, options: "label_display=off" })
+  .labelHtml.includes("sp-card-sublabel"), "cover modal preview respects Supporting Information Off");
 
 const coverCommandPreview = hooks.buttonTypePreviewFor("cover", {
   entity: "cover.office_blind",
@@ -1247,7 +1304,8 @@ const garageStatusPreview = hooks.buttonTypePreviewFor("garage", {
   options: "label_display=status",
 });
 assert(garageStatusPreview.iconHtml.includes("mdi-garage"), "garage status preview uses the garage icon");
-assert(garageStatusPreview.labelHtml.includes("Closed"), "garage status preview uses the status label");
+assert(garageStatusPreview.labelHtml.includes('sp-card-sublabel-line">Closed</span>'),
+  "garage status preview uses a separate status line");
 assert(!garageStatusPreview.labelHtml.includes("sp-type-badge"), "garage status preview omits the card-type badge");
 
 const garageOpenPreview = hooks.buttonTypePreviewFor("garage", {
@@ -1483,7 +1541,7 @@ const mediaNowPlayingPreview = hooks.buttonTypePreviewFor("media", {
 assert(mediaNowPlayingPreview.iconHtml.includes("Track Title"), "media now-playing preview uses the shared mock title");
 assert(mediaNowPlayingPreview.labelHtml.includes("Artist Name"), "media now-playing preview uses the shared mock artist");
 assert(mediaNowPlayingPreview.labelHtml.includes("sp-media-now-artist"), "media now-playing preview keeps artist styling");
-assert(previewStylesSource.includes(".sp-media-now-artist{font-size:var(--btn-label);line-height:1.2;color:var(--preview-text-primary);font-weight:var(--btn-label-weight,400)}"), "media artists use standard card-label typography");
+assert(previewStylesSource.includes(".sp-media-now-artist{font-size:var(--btn-label);line-height:1.2;color:var(--card-text-color,var(--preview-text-primary));font-weight:var(--btn-label-weight,400)}"), "media artists use standard card-label typography");
 
 const mediaCoverArtPreview = hooks.buttonTypePreviewFor("media", {
   entity: "media_player.office",

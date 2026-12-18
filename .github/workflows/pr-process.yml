@@ -21,5 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          path: source
       - name: Check PR documentation decision
-        run: python3 scripts/check_pr_process.py
+        run: python3 source/scripts/check_pr_process.py

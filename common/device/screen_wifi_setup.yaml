@@ -18,8 +18,8 @@ lvgl:
       pad_all: 0
       widgets:
         - obj:
-            width: $screen_width
-            height: $screen_height
+            width: 100%
+            height: 100%
             bg_opa: 0%
             border_width: 0
             pad_all: 0
@@ -38,7 +38,7 @@ lvgl:
             widgets:
               - obj:
                   align: center
-                  width: $content_width
+                  width: 92%
                   height: SIZE_CONTENT
                   bg_opa: 0%
                   border_width: 0
@@ -62,14 +62,14 @@ lvgl:
                         text: ""
                         text_font: $setup_title_font_id
                         text_color: $theme_text_primary_color
-                        width: $content_width
+                        width: 100%
                         text_align: center
                     - label:
                         id: wifi_setup_instructions
                         text: ""
                         text_font: $setup_body_font_id
                         text_color: $theme_text_muted_color
-                        width: $content_width
+                        width: 100%
                         text_align: center
 
 script:
@@ -80,7 +80,8 @@ script:
           lv_label_set_text(id(wifi_setup_title), espcontrol_i18n("Configure your WiFi"));
           std::string hotspot_ssid = wifi::global_wifi_component->get_ap().get_ssid().str();
           if (hotspot_ssid.empty()) hotspot_ssid = "${friendly_name}";
-          std::string msg = std::string(espcontrol_i18n_key("connect_to")) +
+          std::string msg = std::string(espcontrol_i18n_key("connect_to_the_wifi_hotspot")) +
                             " '" + hotspot_ssid + "' " +
-                            espcontrol_i18n_key("to_configure_your_network_settings");
+                            espcontrol_i18n_key("to_configure_your_network") +
+                            "\n" + espcontrol_i18n_key("then_visit_192_168_4_1_in_your_browser");
           lv_label_set_display_text(id(wifi_setup_instructions), msg.c_str());

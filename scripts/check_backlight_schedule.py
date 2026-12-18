@@ -114,19 +114,23 @@ def check_recovery(source: str) -> None:
             force_off_adapter(fade_source), encoding="utf-8"
         )
         (output / "backlight_brightness_adapter.inc").write_text(
-            textwrap.dedent(source[start:end]), encoding="utf-8"
+            textwrap.dedent(source[start:end]).replace(
+                "->write_state(id(display_backlight))", "->write_state(&id(display_backlight))"
+            ), encoding="utf-8"
         )
         (output / "backlight_fade_start.inc").write_text(
             textwrap.dedent(fade_source[fade_start:fade_end]), encoding="utf-8"
         )
         binary = output / "backlight_recovery_test"
-        subprocess.run([
+        command = [
             "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
             "-I", str(ROOT / "components" / "espcontrol"), "-I", str(output),
             str(ROOT / "tests" / "firmware" / "backlight_recovery_test.cpp"),
             "-o", str(binary),
-        ], check=True)
-        subprocess.run([str(binary)], check=True)
+        ]
+        for flags in ([], ["-DESPCONTROL_UI_PROFILE_GUITION_ESP32_S3_4848S040"], ["-DUSE_ESP32_VARIANT_ESP32P4"]):
+            subprocess.run(command + flags, check=True)
+            subprocess.run([str(binary)], check=True)
     print("backlight interrupted-fade recovery and reported off state: ok")
 
 
@@ -148,7 +152,7 @@ def check_clock_switches_without_fade() -> None:
         "all clock screensaver brightness writes must be immediate"
     )
     reveal_overlay = clock_view.index(
-        "lv_obj_clear_flag(id(clock_screensaver), LV_OBJ_FLAG_HIDDEN);"
+        "espcontrol::lvgl_flags::set<LV_OBJ_FLAG_HIDDEN>(id(clock_screensaver), false);"
     )
     refresh_overlay = clock_view.index("lv_refr_now(nullptr);", reveal_overlay)
     direct_brightness = clock_view.index(

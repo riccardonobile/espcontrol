@@ -16,6 +16,27 @@ const char *EspIdfPanelConfigBlobStorage::slot_key(uint8_t slot) {
   return slot == 0 ? "slot_a" : (slot == 1 ? "slot_b" : nullptr);
 }
 
+EspIdfPanelConfigBlobStorage::~EspIdfPanelConfigBlobStorage() {
+#ifdef USE_ESP32
+  if (handle_ != 0) nvs_close(handle_);
+#endif
+}
+
+bool EspIdfPanelConfigBlobStorage::begin_read_only() {
+#ifdef USE_ESP32
+  if (ready_) return false;
+  const esp_err_t result = nvs_open("espcontrol_cfg", NVS_READONLY, &handle_);
+  // A fresh installation may have no native NVS namespace at all.
+  if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) return false;
+  if (result == ESP_ERR_NVS_NOT_FOUND) handle_ = 0;
+  read_only_ = true;
+  ready_ = true;
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool EspIdfPanelConfigBlobStorage::begin() {
 #ifdef USE_ESP32
   if (ready_) return true;
@@ -69,19 +90,21 @@ bool EspIdfPanelConfigBlobStorage::erase_partition_slot(uint8_t slot) {
                                    partition_slot_stride()) == ESP_OK;
 }
 
-bool EspIdfPanelConfigBlobStorage::load_partition_blob(uint8_t slot,
+BlobLoadResult EspIdfPanelConfigBlobStorage::load_partition_blob(uint8_t slot,
                                                         uint8_t *output,
                                                         size_t capacity) {
   if (partition_ == nullptr || slot >= 2 || output == nullptr ||
       capacity != partition_slot_capacity_)
-    return false;
+    return {BlobLoadStatus::FAILED};
   uint32_t marker = 0;
   const size_t offset = partition_slot_offset(slot);
   if (esp_partition_read(partition_, offset, &marker, sizeof(marker)) != ESP_OK)
-    return false;
-  if (marker != PARTITION_COMMIT_MARKER) return false;
+    return {BlobLoadStatus::FAILED};
+  if (marker != PARTITION_COMMIT_MARKER) return {BlobLoadStatus::MISSING};
   return esp_partition_read(partition_, offset + PARTITION_SLOT_HEADER_SIZE,
-                            output, capacity) == ESP_OK;
+                            output, capacity) == ESP_OK
+             ? BlobLoadResult{BlobLoadStatus::OK, capacity}
+             : BlobLoadResult{BlobLoadStatus::FAILED};
 }
 
 bool EspIdfPanelConfigBlobStorage::save_partition_blob(uint8_t slot,
@@ -142,10 +165,9 @@ BlobLoadResult EspIdfPanelConfigBlobStorage::load_blob(uint8_t slot,
     return {BlobLoadStatus::FAILED};
   if (partition_backed_) {
     if (capacity != partition_slot_capacity_) return {BlobLoadStatus::FAILED};
-    return load_partition_blob(slot, output, capacity)
-               ? BlobLoadResult{BlobLoadStatus::OK, capacity}
-               : BlobLoadResult{BlobLoadStatus::MISSING};
+    return load_partition_blob(slot, output, capacity);
   }
+  if (read_only_ && handle_ == 0) return {BlobLoadStatus::MISSING};
   size_t stored_size = 0;
   esp_err_t result = nvs_get_blob(handle_, key, nullptr, &stored_size);
   if (result == ESP_ERR_NVS_NOT_FOUND) return {BlobLoadStatus::MISSING};
@@ -166,11 +188,18 @@ BlobLoadResult EspIdfPanelConfigBlobStorage::load_blob(uint8_t slot,
 bool EspIdfPanelConfigBlobStorage::save_blob(uint8_t slot, const uint8_t *data,
                                               size_t size) {
 #ifdef USE_ESP32
+  sync_failure_ = StoreStatus::SYNC_FAILED;
+  if (read_only_) return false;
   const char *key = slot_key(slot);
   if (partition_backed_)
     return ready_ && save_partition_blob(slot, data, size);
-  return ready_ && key != nullptr && (size == 0 || data != nullptr) &&
-         nvs_set_blob(handle_, key, data, size) == ESP_OK;
+  if (!ready_ || key == nullptr || (size > 0 && data == nullptr))
+    return false;
+  const auto result = nvs_set_blob(handle_, key, data, size);
+  if (result == ESP_ERR_NVS_NOT_ENOUGH_SPACE ||
+      result == ESP_ERR_NVS_VALUE_TOO_LONG)
+    sync_failure_ = StoreStatus::STORAGE_FULL;
+  return result == ESP_OK;
 #else
   (void) slot;
   (void) data;
@@ -181,9 +210,91 @@ bool EspIdfPanelConfigBlobStorage::save_blob(uint8_t slot, const uint8_t *data,
 
 bool EspIdfPanelConfigBlobStorage::sync() {
 #ifdef USE_ESP32
+  if (read_only_) return false;
   if (partition_backed_) return ready_;
+  // A rejected set_blob leaves its old value intact. A failed commit does
+  // not prove that publication was rejected, so retain the generic error even
+  // if a backend reports a capacity code here. The store still rolls back.
+  sync_failure_ = StoreStatus::SYNC_FAILED;
   return ready_ && nvs_commit(handle_) == ESP_OK;
 #else
+  return false;
+#endif
+}
+
+bool EspIdfPanelConfigBlobStorage::supports_range_io() const {
+#ifdef USE_ESP32
+  return ready_ && partition_backed_;
+#else
+  return false;
+#endif
+}
+
+bool EspIdfPanelConfigBlobStorage::read_range(uint8_t slot, size_t offset,
+                                              uint8_t *output, size_t size) {
+#ifdef USE_ESP32
+  if (!supports_range_io() || slot >= CONFIGURATION_SLOT_COUNT ||
+      offset > partition_slot_capacity_ ||
+      size > partition_slot_capacity_ - offset ||
+      (size > 0 && output == nullptr))
+    return false;
+  uint32_t marker = 0;
+  const size_t base = partition_slot_offset(slot);
+  if (esp_partition_read(partition_, base, &marker, sizeof(marker)) != ESP_OK)
+    return false;
+  if (size == 0)
+    return true;
+  if (marker != PARTITION_COMMIT_MARKER) {
+    std::memset(output, 0xFF, size);
+    return true;
+  }
+  return esp_partition_read(partition_,
+                            base + PARTITION_SLOT_HEADER_SIZE + offset, output,
+                            size) == ESP_OK;
+#else
+  (void)slot;
+  (void)offset;
+  (void)output;
+  (void)size;
+  return false;
+#endif
+}
+
+bool EspIdfPanelConfigBlobStorage::write_range(uint8_t slot, size_t offset,
+                                               const uint8_t *data,
+                                               size_t size) {
+#ifdef USE_ESP32
+  if (!supports_range_io() || slot >= CONFIGURATION_SLOT_COUNT ||
+      offset > partition_slot_capacity_ ||
+      size > partition_slot_capacity_ - offset || (size > 0 && data == nullptr))
+    return false;
+  if (size == 0)
+    return true;
+  const size_t base = partition_slot_offset(slot);
+  if (offset == 0) {
+    if (size != sizeof(uint32_t))
+      return false;
+    if (std::all_of(data, data + size,
+                    [](uint8_t value) { return value == 0; }))
+      return erase_partition_slot(slot);
+    // Match the deployed full-blob writer: publish the outer marker only
+    // after the complete inner envelope and payload have reached flash.
+    if (esp_partition_write(partition_, base + PARTITION_SLOT_HEADER_SIZE, data,
+                            size) != ESP_OK)
+      return false;
+    return esp_partition_write(partition_, base, &PARTITION_COMMIT_MARKER,
+                               sizeof(PARTITION_COMMIT_MARKER)) == ESP_OK;
+  }
+  if (offset < sizeof(uint32_t))
+    return false;
+  return esp_partition_write(partition_,
+                             base + PARTITION_SLOT_HEADER_SIZE + offset, data,
+                             size) == ESP_OK;
+#else
+  (void)slot;
+  (void)offset;
+  (void)data;
+  (void)size;
   return false;
 #endif
 }

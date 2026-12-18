@@ -1,3 +1,4 @@
+import type { NativePageEditorLoader } from "../features/page_editor";
 import { state } from "../state/app_instance";
 import { applySseHandlerAliases } from "../state/event_aliases";
 import {
@@ -15,6 +16,7 @@ import {
     isC6FirmwareUpdateAvailableEvent,
     isFirmwareCheckButtonEvent,
     isFirmwareInstallButtonEvent,
+    isFirmwareReleaseChannelEvent,
     isFirmwareUpdateEvent,
     isFirmwareVersionEvent,
 } from "../state/firmware_events";
@@ -24,6 +26,7 @@ import type { UiRuntimeState } from "./state";
 import type { AppTitleFeature } from "./app_title";
 import type { FirmwareVersionFeature } from "./firmware_version_state";
 import type { FirmwareUpdateFeature } from "./firmware_update_state";
+import { parseFirmwareReleaseChannel } from "./firmware_metadata";
 import type { C6FirmwareFeature } from "./c6_firmware_ui";
 import type { EntityStateFeature } from "./entity_state";
 import type { ControlsShellFeature } from "./controls_shell";
@@ -46,8 +49,10 @@ export function createAppEventsFeature(
     c6Firmware: C6FirmwareFeature,
     entityState: Pick<EntityStateFeature, "rememberEntityPostPath">,
     shell: Pick<ControlsShellFeature, "setConfigLocked" | "showBanner">,
-    stateLoader: Pick<StateLoaderFeature, "refreshFirmwareVersion" | "refreshScreensaverTimeout">,
+    stateLoader: Pick<StateLoaderFeature, "refreshFirmwareVersion" | "refreshScreensaverTimeout" | "eventStreamEnabled" | "loadInitialState">,
     gridMigration: Pick<GridMigrationFeature, "schedule">,
+    nativePages?: Pick<NativePageEditorLoader, "refresh" | "invalidate" | "refreshAfterChange">,
+    refreshClockBar: () => void = () => {},
 ): AppEventsFeature {
     const { rememberEntityPostPath } = entityState;
     const { setConfigLocked, showBanner } = shell;
@@ -62,24 +67,25 @@ export function createAppEventsFeature(
     } = c6Firmware;
     // ── SSE ────────────────────────────────────────────────────────────────
     function connectEvents(this: any) {
+        nativePages?.invalidate();
+        void nativePages?.refresh();
         function markConnected(this: any) {
             resetStateForConnection(state);
             runtime.orderReceived = false;
             setConfigLocked(false);
             if (els.banner)
                 els.banner.className = "sp-banner";
-            els.root.querySelectorAll(".sp-apply-btn").forEach(function (this: any, btn?: any) {
-                btn.disabled = false;
-                btn.textContent = "Apply Configuration";
-            });
             clearTimeout(runtime.migrationTimer as any);
             runtime.migrationTimer = setTimeout(gridMigration.schedule, 5000);
             clearTimeout(runtime.sliderMigrationTimer as any);
             runtime.pendingSliderSubpageMigrations = {};
             stateLoader.refreshFirmwareVersion();
             stateLoader.refreshScreensaverTimeout();
+            void nativePages?.refresh();
+            refreshClockBar();
         }
         function handleDisconnected(this: any) {
+            nativePages?.invalidate();
             setConfigLocked(true, "Reconnecting to device\u2026");
             showBanner("Reconnecting to device\u2026", "offline");
         }
@@ -93,7 +99,11 @@ export function createAppEventsFeature(
             var val: any = d.state != null ? String(d.state) : "";
             for (var ki: any = 0; ki < keys.length; ki++) {
                 if (sseHandlers[keys[ki]]) {
-                    sseHandlers[keys[ki]](val, d, keys[ki]);
+                    const handler = sseHandlers[keys[ki]];
+                    handler.call(sseHandlers, val, d, keys[ki]);
+                    if (state.nativePageSnapshotLoaded &&
+                        (handler === sseHandlers["text-button_order"] || handler === sseHandlers["text-button_on_color"]))
+                        nativePages?.refreshAfterChange();
                     return;
                 }
             }
@@ -103,6 +113,14 @@ export function createAppEventsFeature(
             }
             if (isFirmwareUpdateEvent(id, d)) {
                 setFirmwareUpdateInfo(d);
+                return;
+            }
+            if (isFirmwareReleaseChannelEvent(id, d)) {
+                const channel = parseFirmwareReleaseChannel(d.value ?? val);
+                if (channel && channel !== state.firmwareReleaseChannel) {
+                    firmwareUpdate.setReleaseChannel(channel);
+                    void stateLoader.refreshFirmwareVersion();
+                }
                 return;
             }
             if (isFirmwareInstallButtonEvent(id, d)) {
@@ -153,16 +171,23 @@ export function createAppEventsFeature(
                     var m: any = keys[pk].match(ssePatterns[i].re);
                     if (m) {
                         ssePatterns[i].fn(m, val, d);
+                        // Entity events still announce external legacy edits,
+                        // but native-loaded pages refresh as a whole document.
+                        if (state.nativePageSnapshotLoaded) nativePages?.refreshAfterChange();
                         return;
                     }
                 }
             }
             console.log("[state] unhandled:", id, val);
         }
+        // SSE has no end-of-initial-state marker. Read a bounded initial
+        // snapshot too, so backup export can await all saved settings.
+        if (stateLoader.eventStreamEnabled()) stateLoader.loadInitialState(handleState);
         reconnectController.connect({
             "onConnected": markConnected,
             "onDisconnected": handleDisconnected,
             "onPing": pageTitle.handleWebServerPingEvent,
+            "onConfigurationChange": () => nativePages?.refreshAfterChange(),
             "parseState": function (e: any) { return parseEntityEventData(e.data); },
             "onState": handleState,
         });

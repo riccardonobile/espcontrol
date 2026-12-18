@@ -1,5 +1,9 @@
 #pragma once
 
+#include "lvgl_object_flags.h"
+
+#include "page_scene_selection.h"
+
 // Included after the card drivers. Resolve afresh before and after waking;
 // this file owns no card runtime, subscriptions, or persistent target cache.
 
@@ -13,6 +17,7 @@ inline ModalTarget card_modal_target(const Context &context, const ParsedCfg &co
     climate_control_driver_modal_target, fan_control_driver_modal_target,
     numeric_selectable_driver_modal_target, media_driver_modal_target,
     image_driver_modal_target, alarm_driver_modal_target, wifi_qr_driver_modal_target,
+    weather_driver_modal_target,
   };
   for (auto probe : probes) {
     ModalTarget target = probe(context, config, button);
@@ -54,7 +59,7 @@ struct RemoteModalSelection {
 inline RemoteModalSelection remote_modal_find(const std::string &entity) {
   RemoteModalSelection selection;
   for (const auto &entry : navigation_home_targets()) {
-    if (!entry.button || lv_obj_has_flag(entry.button, LV_OBJ_FLAG_HIDDEN)) continue;
+    if (!entry.button || espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(entry.button)) continue;
     const ParsedCfg config = parse_cfg(entry.config);
     selection.consider(espcontrol::cards::card_modal_target(
       card_runtime_context(config), config, entry.button), entity, config.entity,
@@ -63,9 +68,9 @@ inline RemoteModalSelection remote_modal_find(const std::string &entity) {
   for (const auto &page : navigation_subpages()) {
     const auto *parent = navigation_find_slot_target(page.slot);
     if (!page.screen || !parent || !parent->button ||
-        lv_obj_has_flag(parent->button, LV_OBJ_FLAG_HIDDEN)) continue;
+        espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(parent->button)) continue;
     for (const auto &card : page.cards) {
-      if (!card.button || lv_obj_has_flag(card.button, LV_OBJ_FLAG_HIDDEN)) continue;
+      if (!card.button || espcontrol::lvgl_flags::is_set<LV_OBJ_FLAG_HIDDEN>(card.button)) continue;
       const ParsedCfg config = parsed_cfg_from_subpage_btn(card.definition);
       selection.consider(espcontrol::cards::card_modal_target(
         card_runtime_context(config, espcontrol::cards::Surface::SUBPAGE),
@@ -106,11 +111,19 @@ inline bool remote_modal_resolve(const std::string &entity_id, bool ui_ready,
 }
 
 inline bool espcontrol_can_open_modal(const std::string &entity_id, bool ui_ready) {
+  if (espcontrol::pooled_application_selected()) {
+    auto *scene = espcontrol::application_scene_navigation();
+    return ui_ready && scene && scene->can_open_modal(entity_id);
+  }
   RemoteModalSelection selection;
   return remote_modal_resolve(entity_id, ui_ready, selection);
 }
 
 inline bool espcontrol_open_modal(const std::string &entity_id, bool ui_ready) {
+  if (espcontrol::pooled_application_selected()) {
+    auto *scene = espcontrol::application_scene_navigation();
+    return ui_ready && scene && scene->open_modal(entity_id);
+  }
   RemoteModalSelection selection;
   if (!remote_modal_resolve(entity_id, ui_ready, selection)) return false;
   // Keep the underlying screen. Closing a remote subpage modal must not navigate.
@@ -127,6 +140,11 @@ inline bool espcontrol_open_modal(const std::string &entity_id, bool ui_ready) {
 }
 
 inline void espcontrol_close_modal() {
+  if (espcontrol::pooled_application_selected()) {
+    if (auto *scene = espcontrol::application_scene_navigation())
+      scene->close_modal();
+    return;
+  }
   control_modal_close_nested_menu();
   control_modal_force_close_active();
 }
@@ -169,18 +187,30 @@ inline bool remote_subpage_resolve(const std::string &label, bool ui_ready,
 }
 
 inline bool espcontrol_can_open_subpage(const std::string &label, bool ui_ready) {
+  if (espcontrol::pooled_application_selected()) {
+    auto *scene = espcontrol::application_scene_navigation();
+    return ui_ready && scene && scene->can_open_subpage(label);
+  }
   NavigationHomeTargetEntry *target = nullptr;
   return remote_subpage_resolve(label, ui_ready, target);
 }
 
 inline bool espcontrol_open_subpage(const std::string &label, bool ui_ready,
                                     lv_obj_t *main_page_obj) {
+  if (espcontrol::pooled_application_selected()) {
+    auto *scene = espcontrol::application_scene_navigation();
+    return ui_ready && main_page_obj && scene && scene->open_subpage(label);
+  }
   NavigationHomeTargetEntry *target = nullptr;
   if (!remote_subpage_resolve(label, ui_ready && main_page_obj != nullptr, target)) return false;
   return navigation_activate_home_target(target, main_page_obj);
 }
 
 inline bool espcontrol_close_subpage(lv_obj_t *main_page_obj) {
+  if (espcontrol::pooled_application_selected()) {
+    auto *scene = espcontrol::application_scene_navigation();
+    return main_page_obj && scene && scene->close_subpage();
+  }
   if (alarm_display_takeover_active()) {
     ESP_LOGW("close_subpage", "Rejected request: alarm display is active");
     return false;

@@ -1,3 +1,5 @@
+import { additionalSupportingMode, renderSupportingInformation, supportingInformation } from "../application/card_supporting_information";
+import { preserveCardColorOptions } from "../model/config_primitives";
 import { iconSlug } from "../application/ui_primitives";
 import type { CardRegistry, CardUiServices } from "../application/card_registry";
 import type { ConfigModalTabOptionsFeature } from "../application/config_modal_tab_options";
@@ -178,7 +180,7 @@ export function registerFanCardTypes(
                 b.sensor = "";
                 b.unit = "";
                 b.precision = "";
-                b.options = opts.type === "fan_control" ? normalizeFanControlOptions(b.options) : "";
+                b.options = opts.type === "fan_control" ? normalizeFanControlOptions(b.options) : preserveCardColorOptions(b.options, "");
                 b.icon = fanControlDefaultIcon(opts.type);
                 b.icon_on = opts.type === "fan_switch" ? "Fan" : "Auto";
             },
@@ -186,7 +188,7 @@ export function registerFanCardTypes(
                 b.sensor = "";
                 b.unit = "";
                 b.precision = "";
-                b.options = b.type === "fan_control" ? normalizeFanControlOptions(b.options) : "";
+                b.options = b.type === "fan_control" ? normalizeFanControlOptions(b.options) : preserveCardColorOptions(b.options, "");
                 if (!b.icon || b.icon === "Auto")
                     b.icon = fanControlDefaultIcon(b.type);
                 if (b.type === "fan_switch") {
@@ -201,6 +203,7 @@ export function registerFanCardTypes(
                 helpers.renderCardEntityField(panel, b, helpers, FAN_CARD_METADATA);
                 helpers.renderCardTextField(panel, b, helpers, FAN_CARD_METADATA.labelField);
                 if (b.type === "fan_control") {
+                    renderSupportingInformation(panel, b, helpers);
                     renderFanControlTabSettings(panel, b, helpers);
                 }
                 if (b.type === "fan_switch") {
@@ -240,9 +243,14 @@ export function registerFanCardTypes(
                             '<span class="sp-slider-fill"></span>' +
                             '</span></span>';
                 }
+                const mode = type === "fan_control" ? supportingInformation(type, b.options) : "off";
+                const directionTitle = type === "fan_direction" && additionalSupportingMode(b) === "title";
                 return {
                     iconHtml: iconHtml,
-                    labelHtml: cardBadgeLabelHtml(helpers, label, fanControlBadgeIcon(type)),
+                    labelEditable: !directionTitle,
+                    labelHtml: cardBadgeLabelHtml(helpers, directionTitle ? "Reverse" : label, fanControlBadgeIcon(type),
+                        type === "fan_speed" || mode === "speed" ? "80%"
+                            : type === "fan_preset" || mode === "preset" ? "Sleep" : mode === "power" ? "On" : undefined),
                 };
             },
         };

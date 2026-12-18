@@ -1,15 +1,21 @@
 #pragma once
 
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "esphome/components/api/homeassistant_service.h"
+#include "esphome/components/lvgl/lvgl_esphome.h"
 #include "ha_read_coordinator.h"
 #include "home_assistant_binding_service.h"
 #include "external_memory_allocator.h"
 #include "espcontrol_app_core.h"
+#include "home_assistant_transport_runtime.h"
+#include "interaction_trace.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
@@ -72,26 +78,27 @@ inline bool ha_internal_heap_available(const char *stage,
 struct EspHomeHaReadTransport {
   using State = esphome::StringRef;
   using Callback = HomeAssistantStateCallback;
+  static constexpr bool RECLAIMABLE_SUBSCRIPTIONS = true;
 
   bool available() const { return ha_api_available(); }
   bool state_connected() const { return ha_api_state_connected(); }
 
-  void subscribe(const std::string &entity_id,
+  uint32_t subscribe(const std::string &entity_id,
                  const std::string &attribute,
                  Callback callback) {
-    esphome::api::global_api_server->subscribe_home_assistant_state(
-        entity_id, attribute, std::move(callback));
+    return espcontrol::ha::subscribe_owned(entity_id, attribute, std::move(callback));
   }
+  void unsubscribe(uint32_t token) { espcontrol::ha::unsubscribe_owned(token); }
 
-  bool request(const std::string &entity_id, const std::string &attribute) {
+  bool request(std::string_view entity_id, std::string_view attribute) {
     if (!state_connected()) return false;
     // The coordinator already owns a persistent subscription for this pair.
     // Ask for its current value directly: get_home_assistant_state appends a
     // permanent callback and its const-char overload borrows these strings.
     // Appending also cannot wake an already-finished subscription handshake.
     esphome::api::SubscribeHomeAssistantStateResponse request;
-    request.entity_id = esphome::StringRef(entity_id);
-    request.attribute = esphome::StringRef(attribute);
+    request.entity_id = esphome::StringRef(entity_id.data(), entity_id.size());
+    request.attribute = esphome::StringRef(attribute.data(), attribute.size());
     request.once = true;
     bool sent = false;
     for (const auto &client : esphome::api::global_api_server->active_clients()) {
@@ -141,6 +148,9 @@ inline EspHomeHaBindingService &ha_binding_service() {
 }
 
 inline EspHomeHaReadCoordinator &ha_read_coordinator() {
+  espcontrol::ha::set_subscription_maintenance([]() {
+    ha_binding_service().read_coordinator().reclaim_unused_channels();
+  });
   return ha_binding_service().read_coordinator();
 }
 
@@ -175,7 +185,7 @@ inline void ha_log_subscription_diagnostics(const char *stage) {
   size_t psram_free = 0;
 #ifdef USE_API_HOMEASSISTANT_STATES
   if (ha_api_available()) {
-    upstream_subscriptions = esphome::api::global_api_server->get_state_subs().size();
+    upstream_subscriptions = espcontrol::ha::upstream_subscription_count();
   }
 #endif
 #ifdef ESP_PLATFORM
@@ -207,8 +217,16 @@ inline void ha_reset_deferred_state_requests() {
 }
 #define ESPCONTROL_HA_DEFERRED_HELPERS_DEFINED 1
 
+// A card family can clear its live snapshot with the same disconnect event;
+// the HA coordinator continues to own replay and reconnect subscriptions.
+inline void (*&ha_retained_state_invalidated_handler())() {
+  static void (*handler)() = nullptr;
+  return handler;
+}
+
 inline void ha_invalidate_retained_state() {
   ha_read_coordinator().invalidate_retained_state();
+  if (auto handler = ha_retained_state_invalidated_handler()) handler();
   ha_log_subscription_diagnostics("client-disconnected");
 }
 
@@ -223,22 +241,21 @@ inline void ha_flush_deferred_state_requests(size_t max_requests = 8) {
       max_requests, HA_READ_INTERNAL_FREE_MIN_BYTES, HA_READ_INTERNAL_LARGEST_MIN_BYTES);
 }
 
-// ESPHome normally advertises Home Assistant state subscriptions once during
-// the API handshake. Card configuration can rebuild the grid after that
-// handshake, so re-announce the expanded list to the existing Home Assistant
-// client instead of waiting for a reconnect before the cards receive data.
+// Refresh current values without adding another remote persistent listener.
+// Native registration changes reconnect HA separately from loop maintenance.
 inline void ha_reannounce_state_subscriptions() {
-  if (!ha_api_state_connected()) return;
-  for (const auto &client : esphome::api::global_api_server->active_clients()) {
-    if (!client) continue;
-    const char *client_name = client->get_name();
-    if (client_name == nullptr ||
-        std::string(client_name).find("Home Assistant") == std::string::npos) {
-      continue;
-    }
-    client->on_subscribe_home_assistant_states_request();
-  }
-  ha_log_subscription_diagnostics("grid-reannounce");
+  espcontrol::ha::request_state_refresh();
+  ha_log_subscription_diagnostics("grid-refresh-requested");
+}
+
+template<typename String>
+inline void ha_set_action_string(String &field, std::string_view value) {
+  field = String(value.data() != nullptr ? value.data() : "", value.size());
+}
+
+template<typename String>
+inline void ha_set_action_string(String &field, const char *value) {
+  ha_set_action_string(field, std::string_view(value != nullptr ? value : ""));
 }
 
 inline bool ha_action_begin(esphome::api::HomeassistantActionRequest &req,
@@ -247,35 +264,42 @@ inline bool ha_action_begin(esphome::api::HomeassistantActionRequest &req,
                             size_t data_count,
                             uint32_t call_id = 0) {
   if (!ha_api_available() || service == nullptr || service[0] == '\0') return false;
-  req.service = decltype(req.service)(service);
+  ha_set_action_string(req.service, service);
   req.is_event = is_event;
   if (call_id != 0) req.call_id = call_id;
   req.data.init(data_count);
   return true;
 }
 
+// Request fields may borrow their bytes until ha_action_send() returns.
+inline void ha_action_add_data(esphome::api::HomeassistantActionRequest &req,
+                               const char *key,
+                               std::string_view value) {
+  auto &kv = req.data.emplace_back();
+  ha_set_action_string(kv.key, key);
+  ha_set_action_string(kv.value, value);
+}
+
 inline void ha_action_add_data(esphome::api::HomeassistantActionRequest &req,
                                const char *key,
                                const char *value) {
-  auto &kv = req.data.emplace_back();
-  kv.key = decltype(kv.key)(key ? key : "");
-  kv.value = decltype(kv.value)(value ? value : "");
+  ha_action_add_data(req, key, std::string_view(value != nullptr ? value : ""));
 }
 
 inline void ha_action_add_data_template(esphome::api::HomeassistantActionRequest &req,
                                         const char *key,
                                         const char *value) {
   auto &kv = req.data_template.emplace_back();
-  kv.key = decltype(kv.key)(key ? key : "");
-  kv.value = decltype(kv.value)(value ? value : "");
+  ha_set_action_string(kv.key, key);
+  ha_set_action_string(kv.value, value);
 }
 
 inline void ha_action_add_variable(esphome::api::HomeassistantActionRequest &req,
                                    const char *key,
                                    const char *value) {
   auto &kv = req.variables.emplace_back();
-  kv.key = decltype(kv.key)(key ? key : "");
-  kv.value = decltype(kv.value)(value ? value : "");
+  ha_set_action_string(kv.key, key);
+  ha_set_action_string(kv.value, value);
 }
 
 inline void ha_action_add_entity(esphome::api::HomeassistantActionRequest &req,
@@ -283,14 +307,47 @@ inline void ha_action_add_entity(esphome::api::HomeassistantActionRequest &req,
   ha_action_add_data(req, "entity_id", entity_id.c_str());
 }
 
+// Leave background forecast reads queued while the touch fixture owns action dispatch.
+inline bool ha_timing_fixture_active() {
+#ifdef ESP_PLATFORM
+  const auto &trace = espcontrol::interaction_trace();
+  return trace.synthetic && trace.window_ms && trace.active(lv_tick_get());
+#else
+  return false;
+#endif
+}
+
 inline bool ha_action_send(esphome::api::HomeassistantActionRequest &req) {
   if (!ha_api_state_connected()) return false;
   if (!ha_internal_heap_available("Home Assistant action",
                                   HA_ACTION_INTERNAL_FREE_MIN_BYTES,
                                   HA_ACTION_INTERNAL_LARGEST_MIN_BYTES)) return false;
+#ifdef ESP_PLATFORM
+  auto &trace = espcontrol::interaction_trace();
+  if (trace.synthetic && trace.window_ms) {
+    const auto now = lv_tick_get();
+    if (trace.active(now)) {
+      const auto view = [](const auto &field) {
+        return std::string_view(field.progmem_ptr(), field.size());
+      };
+      const auto service = view(req.service);
+      std::string_view entity;
+      bool direct = !req.is_event && req.data_template.empty() && req.variables.empty();
+      for (const auto &entry : req.data) {
+        const auto key = view(entry.key);
+        if (key == "entity_id" && entity.empty()) entity = view(entry.value);
+        else if (key != "value" || service != "input_number.set_value") direct = false;
+      }
+      if (!trace.allow_action(now, service, entity, direct)) return false;
+    }
+  }
+#endif
   esphome::api::global_api_server->send_homeassistant_action(req);
   return true;
 }
+
+#include "trigger_card_event.h"
+
 
 inline bool ha_send_entity_action(const std::string &entity_id,
                                   const char *service) {
@@ -313,17 +370,33 @@ inline bool ha_send_entity_action(const std::string &entity_id,
   return ha_action_send(req);
 }
 
+#ifdef ESPCONTROL_SDK_HA_ACTION_IDS
+inline uint32_t ha_next_sdk_action_response_call_id() {
+  auto *server = esphome::api::global_api_server;
+  return server ? server->next_action_response_call_id() : 0;
+}
+#endif
+
 inline bool ha_register_action_response_callback(uint32_t call_id,
                                                  HomeAssistantActionResponseCallback callback) {
   if (!ha_api_available() || call_id == 0) return false;
-  esphome::api::global_api_server->register_action_response_callback(call_id, callback);
+#ifdef ESPCONTROL_SDK_HA_ACTION_IDS
+  // EspControl registers before sending and handles send failure synchronously.
+  esphome::api::global_api_server->register_action_response_callback(call_id, true, std::move(callback));
+#else
+  esphome::api::global_api_server->register_action_response_callback(call_id, std::move(callback));
+#endif
   return true;
 }
 
 inline bool ha_cancel_action_response_callback(uint32_t call_id, const char *error_message = "cancelled") {
   if (!ha_api_available() || call_id == 0) return false;
-  esphome::api::global_api_server->handle_action_response(
-    call_id, false, esphome::StringRef(error_message ? error_message : "cancelled"));
+  const esphome::StringRef message(error_message ? error_message : "cancelled");
+#if defined(ESPCONTROL_SDK_HA_ACTION_IDS) && defined(USE_API_HOMEASSISTANT_ACTION_RESPONSES_JSON)
+  esphome::api::global_api_server->handle_action_response(call_id, false, message, nullptr, 0);
+#else
+  esphome::api::global_api_server->handle_action_response(call_id, false, message);
+#endif
   return true;
 }
 

@@ -34,7 +34,7 @@ export interface ApplicationApiFeature {
     postNumberWithObjectId(name?: string, objectId?: string, value?: any, errorMessage?: string): void;
     postNumberWithObjectIds(name?: string, objectIds?: string[], value?: any, errorMessage?: string): void;
     postSelectWithObjectId(name?: string, objectId?: string, option?: any, errorMessage?: string): void;
-    postSelectWithObjectIds(name?: string, objectIds?: string[], option?: any, errorMessage?: string): void;
+    postSelectWithObjectIds(name?: string, objectIds?: string[], option?: any, errorMessage?: string): Promise<any>;
     postScreensaverTimeout(value?: any): void;
     postScreensaverAction(value?: any): void;
     postScreensaverDimmedBrightness(value?: any): void;
@@ -43,7 +43,7 @@ export interface ApplicationApiFeature {
     postHomeScreenTimeout(value?: any): void;
     postSwitchWithObjectId(name?: string, objectId?: string, on?: boolean, errorMessage?: string): void;
     postSwitchWithObjectIds(name?: string, objectIds?: string[], on?: boolean, errorMessage?: string): void;
-    getJsonQuietly(path?: string, callback?: (data: any) => void, options?: { credentials?: RequestCredentials }): Promise<any>;
+    getJsonQuietly(path?: string, callback?: (data: any) => void, options?: { credentials?: RequestCredentials; strict?: boolean }): Promise<any>;
     getJsonFirst(paths?: string[], callback?: (data: any) => void): Promise<any>;
     entityDetailPath(domain?: string, name?: string, detail?: string): string;
     entityDetailPaths(domain?: string, names?: string[], detail?: string): string[];
@@ -195,7 +195,7 @@ export function createApplicationApiFeature(
         postWithObjectId("select", name, objectId, "set?option=" + encodeURIComponent(option), errorMessage);
     }
     function postSelectWithObjectIds(this: any, name?: any, objectIds?: any, option?: any, errorMessage?: any) {
-        postWithObjectIds("select", name, objectIds, "set?option=" + encodeURIComponent(option), errorMessage);
+        return postWithObjectIds("select", name, objectIds, "set?option=" + encodeURIComponent(option), errorMessage);
     }
     function postScreensaverTimeout(this: any, value?: any) {
         if (!screensaverTimeoutSupported(value)) {
@@ -227,8 +227,10 @@ export function createApplicationApiFeature(
     function postSwitchWithObjectIds(this: any, name?: any, objectIds?: any, on?: any, errorMessage?: any) {
         postWithObjectIds("switch", name, objectIds, on ? "turn_on" : "turn_off", errorMessage);
     }
-    function getJsonQuietly(this: any, path?: any, callback?: any, options?: { credentials?: RequestCredentials }) {
-        return deviceApiClient.getJson(path, options).then(function (this: any, result?: any) {
+    function getJsonQuietly(this: any, path?: any, callback?: any, options?: { credentials?: RequestCredentials; strict?: boolean }) {
+        return deviceApiClient.getJson(path, options?.credentials ? { credentials: options.credentials } : undefined).then(function (this: any, result?: any) {
+            if (options?.strict && !result.ok && !(result.kind === "http-error" && result.status === 404))
+                throw new Error("Could not read the saved configuration.");
             var data: any = result.ok ? result.value : null;
             if (data && callback)
                 callback(data);

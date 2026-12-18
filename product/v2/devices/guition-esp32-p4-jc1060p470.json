@@ -15,6 +15,16 @@
     "public": {
       "name": "Guition JC1060P470",
       "docsPath": "/screens/jc1060p470"
+    },
+    "web": {
+      "continuousCorners": true
+    },
+    "firmware": {
+      "package": {
+        "substitutions": {
+          "button_radius": "10px"
+        }
+      }
     }
   },
   "overrides": {
@@ -24,7 +34,7 @@
           "clock_font_size": "\"140\""
         },
         "backlightPwmFrequency": {
-          "wifi": "1000Hz",
+          "wifi": "20000Hz",
           "ethernet": "20000Hz"
         }
       }
